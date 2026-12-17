@@ -69,6 +69,10 @@ struct EngineMetrics {
     double recent_tok_per_s = 0.0;
     uint32_t kv_total_blocks = 0;
     uint32_t kv_used_blocks = 0;
+    double rss_mb = 0.0;
+    double peak_rss_mb = 0.0;
+    double weight_mb = 0.0;
+    double kv_cache_mb = 0.0;
     std::string backend_name;
     std::string device_name;
 };

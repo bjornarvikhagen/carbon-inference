@@ -624,6 +624,9 @@ int32_t InferenceEngine::sample_token(SequenceState& seq, uint32_t logit_row_idx
 
 EngineMetrics InferenceEngine::metrics() const {
     EngineMetrics m;
+    const auto mem = get_process_memory();
+    m.rss_mb = mem.rss_bytes / 1048576.0;
+    m.peak_rss_mb = mem.peak_rss_bytes / 1048576.0;
     m.total_requests = total_requests_.load(std::memory_order_relaxed);
     m.completed_requests = completed_requests_.load(std::memory_order_relaxed);
     m.total_prompt_tokens = total_prompt_tokens_.load(std::memory_order_relaxed);

@@ -22,7 +22,7 @@ static void print_usage(const char* prog) {
         "Options:\n"
         "  --host <ip>              Bind address (default: 0.0.0.0)\n"
         "  --port <port>            HTTP port (default: 8080)\n"
-        "  --dtype <q4|fp16>        Weight execution precision (default: q4)\n"
+        "  --dtype <auto|q4|fp16>   Weight precision (default auto, synthetic q4)\n"
         "  --backend <auto|metal|neon> Compute backend (default: auto -> Metal GPU)\n"
         "  --kv-mb <mb>             Paged KV cache memory pool in MB (default: 2048)\n"
         "  --max-batch-tokens <n>   Max ragged tokens per forward step (default: 512)\n"
@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     std::string synthetic_preset;
     std::string export_gguf_path;
     std::string backend_choice = "auto";
-    carbon::WeightDType dtype = carbon::WeightDType::Q4_G32;
+    carbon::WeightDType dtype = carbon::WeightDType::AUTO;
     carbon::ServerConfig scfg;
     carbon::EngineConfig ecfg;
     int num_threads = 8;
@@ -59,7 +59,10 @@ int main(int argc, char** argv) {
         else if (arg == "--port" || arg == "-p") scfg.port = static_cast<uint16_t>(std::stoi(next()));
         else if (arg == "--dtype") {
             std::string d = next();
-            dtype = (d == "fp16" || d == "f16") ? carbon::WeightDType::FP16 : carbon::WeightDType::Q4_G32;
+            if (d == "auto") dtype = carbon::WeightDType::AUTO;
+            else if (d == "fp16" || d == "f16") dtype = carbon::WeightDType::FP16;
+            else if (d == "q4") dtype = carbon::WeightDType::Q4_G32;
+            else { std::fprintf(stderr, "Invalid dtype, use auto, q4 or fp16\n"); return 1; }
         } else if (arg == "--backend") backend_choice = next();
         else if (arg == "--kv-mb") ecfg.kv_cache_budget_mb = static_cast<size_t>(std::stoull(next()));
         else if (arg == "--max-batch-tokens") ecfg.max_batch_tokens = static_cast<uint32_t>(std::stoul(next()));
@@ -87,13 +90,14 @@ int main(int argc, char** argv) {
 
         if (!synthetic_preset.empty()) {
             const double t0 = carbon::now_ms();
+            if (dtype == carbon::WeightDType::AUTO) dtype = carbon::WeightDType::Q4_G32;
             carbon::ModelLoader::build_synthetic_model(synthetic_preset, weights, tokenizer, dtype);
             std::fprintf(stderr,
                          "[Carbon] Built synthetic '%s' model (%u layers, hidden=%u, inter=%u, %.1f MB %s) in %.1f ms\n",
                          synthetic_preset.c_str(), weights.config.num_layers, weights.config.hidden_dim,
                          weights.config.intermediate_dim,
                          static_cast<double>(weights.total_weight_bytes()) / (1024.0 * 1024.0),
-                         dtype == carbon::WeightDType::Q4_G32 ? "Q4_G32" : "FP16",
+                         carbon::weight_dtype_name(dtype),
                          carbon::now_ms() - t0);
         } else {
             carbon::LoadOptions lopts;
@@ -141,7 +145,7 @@ int main(int argc, char** argv) {
                      engine.model_config().arch.c_str(),
                      binfo.name.c_str(),
                      binfo.device_name.c_str(),
-                     dtype == carbon::WeightDType::Q4_G32 ? "4-bit Group-32 (Q4_G32)" : "FP16",
+                     carbon::weight_dtype_name(dtype),
                      m.kv_total_blocks,
                      m.kv_total_blocks * carbon::KV_BLOCK_SIZE,
                      carbon::KV_BLOCK_SIZE,

@@ -104,6 +104,9 @@ enum GGMLType : uint32_t {
 };
 
 size_t ggml_row_bytes(GGMLType type, uint32_t cols) {
+    if (!cols || ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && cols % 256) ||
+        ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) && cols % 32))
+        throw std::runtime_error("Invalid GGML row width for block type");
     switch (type) {
         case GGML_TYPE_F32: return static_cast<size_t>(cols) * 4;
         case GGML_TYPE_F16:
@@ -234,13 +237,20 @@ void dequantize_ggml_row_to_fp32(const uint8_t* src, GGMLType type, uint32_t col
 }
 
 void allocate_quant_matrix(QuantMatrix& m, uint32_t rows, uint32_t cols, WeightDType dtype) {
+    if (!rows || !cols) throw std::runtime_error("Empty weight matrix");
+    if (dtype == WeightDType::AUTO) dtype = WeightDType::FP16;
     m.rows = rows;
     m.cols = cols;
     m.dtype = dtype;
-    if (dtype == WeightDType::FP16) {
+    if (is_k_quant(dtype)) {
+        if (cols % 256) throw std::runtime_error("K quant requires complete blocks of 256");
+        m.data.allocate(m.memory_bytes());
+        m.scales.reset();
+    } else if (dtype == WeightDType::FP16) {
         m.data.allocate(static_cast<size_t>(rows) * cols * sizeof(uint16_t));
         m.scales.reset();
     } else {
+        if (dtype != WeightDType::Q4_G32) throw std::runtime_error("Unsupported weight format");
         if (cols % 32 != 0) {
             throw std::runtime_error("Q4_G32 requires cols % 32 == 0, got cols=" + std::to_string(cols));
         }
@@ -259,6 +269,12 @@ void pack_ggml_into_quant_matrix(
     uint32_t cols,
     int num_threads) {
     const size_t src_stride = ggml_row_bytes(src_type, cols);
+
+    if (is_k_quant(dst.dtype)) {
+        if (uint32_t(src_type) != uint32_t(dst.dtype)) throw std::runtime_error("Incompatible K block");
+        std::memcpy(dst.data.ptr + dst_row_offset * src_stride, src_bytes, rows * src_stride);
+        return;
+    }
 
     // Zero-repack ultra-fast path when loading Q4_0 directly into Q4_G32!
     if (src_type == GGML_TYPE_Q4_0 && dst.dtype == WeightDType::Q4_G32) {
@@ -411,6 +427,12 @@ private:
 
 }  // namespace
 
+void unpack_k_row(const QuantMatrix& w, uint32_t row, float* dst) {
+    if (!is_k_quant(w.dtype) || row >= w.rows) throw std::runtime_error("Invalid K block row");
+    auto type = static_cast<GGMLType>(w.dtype);
+    dequantize_ggml_row_to_fp32(w.data.ptr + row * ggml_row_bytes(type, w.cols), type, w.cols, dst);
+}
+
 void ModelLoader::load(
     const std::string& model_path,
     ModelWeights& out_weights,
@@ -425,6 +447,9 @@ void ModelLoader::load(
     } else {
         load_gguf(model_path, out_weights, out_tokenizer, opts);
     }
+    const auto mem = get_process_memory();
+    out_weights.load_peak_rss_bytes = mem.peak_rss_bytes;
+    out_weights.load_steady_rss_bytes = mem.rss_bytes;
 }
 
 void ModelLoader::load_gguf(
@@ -461,6 +486,7 @@ void ModelLoader::load_gguf(
         GGUFTensorInfo ti;
         ti.name = cur.read_string();
         ti.n_dims = cur.read<uint32_t>();
+        if (!ti.n_dims || ti.n_dims > 4) throw std::runtime_error("Invalid GGUF tensor rank");
         for (uint32_t d = 0; d < ti.n_dims && d < 4; ++d) {
             ti.ne[d] = cur.read<uint64_t>();
         }
@@ -495,6 +521,8 @@ void ModelLoader::load_gguf(
     cfg.num_layers = get_u32("block_count", 22);
     cfg.num_q_heads = get_u32("attention.head_count", 32);
     cfg.num_kv_heads = get_u32("attention.head_count_kv", cfg.num_q_heads);
+    if (!cfg.num_q_heads || !cfg.num_kv_heads || cfg.num_q_heads % cfg.num_kv_heads)
+        throw std::runtime_error("Invalid GGUF attention head counts");
     cfg.head_dim = get_u32("attention.key_length", cfg.hidden_dim / std::max(1u, cfg.num_q_heads));
     cfg.max_seq_len = get_u32("context_length", 8192);
     if (opts.max_seq_len_override > 0) cfg.max_seq_len = opts.max_seq_len_override;
@@ -529,6 +557,16 @@ void ModelLoader::load_gguf(
         std::string tok_model = kv.count("tokenizer.ggml.model") ? kv["tokenizer.ggml.model"].s_val : "gpt2";
         bool is_gpt2 = (tok_model == "gpt2");
         std::string chat_tmpl = kv.count("tokenizer.chat_template") ? kv["tokenizer.chat_template"].s_val : "";
+        std::string pre_tok = kv.count("tokenizer.ggml.pre") ? kv["tokenizer.ggml.pre"].s_val : "";
+        bool add_bos = kv.count("tokenizer.ggml.add_bos_token")
+                           ? (kv["tokenizer.ggml.add_bos_token"].i_val != 0)
+                           : (cfg.arch.find("qwen") == std::string::npos);
+        std::vector<int32_t> tok_types;
+        if (kv.count("tokenizer.ggml.token_type")) {
+            const auto& arr = kv["tokenizer.ggml.token_type"].i_arr;
+            tok_types.reserve(arr.size());
+            for (int64_t t : arr) tok_types.push_back(static_cast<int32_t>(t));
+        }
         out_tokenizer.init_from_vocab(
             kv["tokenizer.ggml.tokens"].s_arr,
             kv.count("tokenizer.ggml.scores") ? kv["tokenizer.ggml.scores"].f_arr : std::vector<float>{},
@@ -536,22 +574,42 @@ void ModelLoader::load_gguf(
             bos_id,
             eos_id,
             is_gpt2,
-            chat_tmpl);
+            chat_tmpl,
+            std::move(tok_types),
+            pre_tok,
+            add_bos);
     } else {
         out_tokenizer.init_synthetic(cfg.vocab_size);
     }
 
-    auto tensor_ptr = [&](const GGUFTensorInfo& ti) -> const uint8_t* {
-        if (data_base + ti.offset >= mf.size) {
-            throw std::runtime_error("GGUF tensor offset out of file bounds: " + ti.name);
+    auto format = [&](std::initializer_list<GGMLType> types) {
+        if (opts.target_dtype != WeightDType::AUTO) {
+            if (opts.target_dtype != WeightDType::Q4_G32 && opts.target_dtype != WeightDType::FP16)
+                throw std::runtime_error("Use AUTO for native K blocks");
+            return opts.target_dtype;
         }
+        // A fused projection has a single row stride. Never down-quantize its higher precision rows.
+        for (auto t : types) if (t != *types.begin()) return WeightDType::FP16;
+        switch (*types.begin()) {
+            case GGML_TYPE_Q4_0: return WeightDType::Q4_G32;
+            case GGML_TYPE_Q4_K: return WeightDType::Q4_K;
+            case GGML_TYPE_Q6_K: return WeightDType::Q6_K;
+            default: return WeightDType::FP16;
+        }
+    };
+    auto tensor_ptr = [&](const GGUFTensorInfo& ti, uint32_t cols, uint32_t rows = 1) {
+        auto stride = ggml_row_bytes(ti.type, cols);
+        if (ti.ne[0] != cols || ti.ne[1] != rows || ti.n_dims > 2 ||
+            data_base > mf.size || ti.offset > mf.size - data_base ||
+            rows > (mf.size - data_base - ti.offset) / stride)
+            throw std::runtime_error("Invalid GGUF shape or extent: " + ti.name);
         return mf.data + data_base + ti.offset;
     };
 
     auto load_1d_fp32 = [&](const std::string& name, AlignedBuffer& dst, uint32_t expected_len) {
         const auto& ti = tensors.at(name);
         dst.allocate(static_cast<size_t>(expected_len) * sizeof(float));
-        dequantize_ggml_row_to_fp32(tensor_ptr(ti), ti.type, expected_len, dst.as<float>());
+        dequantize_ggml_row_to_fp32(tensor_ptr(ti, expected_len), ti.type, expected_len, dst.as<float>());
     };
 
     // RoPE inv_freq
@@ -560,8 +618,8 @@ void ModelLoader::load_gguf(
     std::memcpy(out_weights.rope_inv_freq.ptr, inv_freq_vec.data(), inv_freq_vec.size() * sizeof(float));
 
     // Global weights
-    allocate_quant_matrix(out_weights.tok_embeddings, cfg.vocab_size, cfg.hidden_dim, opts.target_dtype);
-    pack_ggml_into_quant_matrix(out_weights.tok_embeddings, 0, tensor_ptr(emb_ti), emb_ti.type,
+    allocate_quant_matrix(out_weights.tok_embeddings, cfg.vocab_size, cfg.hidden_dim, format({emb_ti.type}));
+    pack_ggml_into_quant_matrix(out_weights.tok_embeddings, 0, tensor_ptr(emb_ti, cfg.hidden_dim, cfg.vocab_size), emb_ti.type,
                                 cfg.vocab_size, cfg.hidden_dim, opts.num_threads);
 
     load_1d_fp32("output_norm.weight", out_weights.final_norm, cfg.hidden_dim);
@@ -571,8 +629,8 @@ void ModelLoader::load_gguf(
     } else {
         out_weights.lm_head_tied = false;
         const auto& out_ti = tensors.at("output.weight");
-        allocate_quant_matrix(out_weights.lm_head, cfg.vocab_size, cfg.hidden_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(out_weights.lm_head, 0, tensor_ptr(out_ti), out_ti.type,
+        allocate_quant_matrix(out_weights.lm_head, cfg.vocab_size, cfg.hidden_dim, format({out_ti.type}));
+        pack_ggml_into_quant_matrix(out_weights.lm_head, 0, tensor_ptr(out_ti, cfg.hidden_dim, cfg.vocab_size), out_ti.type,
                                     cfg.vocab_size, cfg.hidden_dim, opts.num_threads);
     }
 
@@ -589,10 +647,10 @@ void ModelLoader::load_gguf(
         const auto& tq = tensors.at(lp + "attn_q.weight");
         const auto& tk = tensors.at(lp + "attn_k.weight");
         const auto& tv = tensors.at(lp + "attn_v.weight");
-        allocate_quant_matrix(lw.w_qkv, cfg.qkv_dim(), cfg.hidden_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_qkv, 0, tensor_ptr(tq), tq.type, cfg.q_dim(), cfg.hidden_dim, opts.num_threads);
-        pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim(), tensor_ptr(tk), tk.type, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
-        pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim() + cfg.kv_dim(), tensor_ptr(tv), tv.type, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
+        allocate_quant_matrix(lw.w_qkv, cfg.qkv_dim(), cfg.hidden_dim, format({tq.type, tk.type, tv.type}));
+        pack_ggml_into_quant_matrix(lw.w_qkv, 0, tensor_ptr(tq, cfg.hidden_dim, cfg.q_dim()), tq.type, cfg.q_dim(), cfg.hidden_dim, opts.num_threads);
+        pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim(), tensor_ptr(tk, cfg.hidden_dim, cfg.kv_dim()), tk.type, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
+        pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim() + cfg.kv_dim(), tensor_ptr(tv, cfg.hidden_dim, cfg.kv_dim()), tv.type, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
 
         if (cfg.has_qkv_bias) {
             lw.b_qkv.allocate(static_cast<size_t>(cfg.qkv_dim()) * sizeof(float));
@@ -600,9 +658,9 @@ void ModelLoader::load_gguf(
             const auto& bq = tensors.at(lp + "attn_q.bias");
             const auto& bk = tensors.at(lp + "attn_k.bias");
             const auto& bv = tensors.at(lp + "attn_v.bias");
-            dequantize_ggml_row_to_fp32(tensor_ptr(bq), bq.type, cfg.q_dim(), bp);
-            dequantize_ggml_row_to_fp32(tensor_ptr(bk), bk.type, cfg.kv_dim(), bp + cfg.q_dim());
-            dequantize_ggml_row_to_fp32(tensor_ptr(bv), bv.type, cfg.kv_dim(), bp + cfg.q_dim() + cfg.kv_dim());
+            dequantize_ggml_row_to_fp32(tensor_ptr(bq, cfg.q_dim()), bq.type, cfg.q_dim(), bp);
+            dequantize_ggml_row_to_fp32(tensor_ptr(bk, cfg.kv_dim()), bk.type, cfg.kv_dim(), bp + cfg.q_dim());
+            dequantize_ggml_row_to_fp32(tensor_ptr(bv, cfg.kv_dim()), bv.type, cfg.kv_dim(), bp + cfg.q_dim() + cfg.kv_dim());
         }
 
         if (cfg.has_qk_norm) {
@@ -611,19 +669,19 @@ void ModelLoader::load_gguf(
         }
 
         const auto& to = tensors.at(lp + "attn_output.weight");
-        allocate_quant_matrix(lw.w_o, cfg.hidden_dim, cfg.q_dim(), opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_o, 0, tensor_ptr(to), to.type, cfg.hidden_dim, cfg.q_dim(), opts.num_threads);
+        allocate_quant_matrix(lw.w_o, cfg.hidden_dim, cfg.q_dim(), format({to.type}));
+        pack_ggml_into_quant_matrix(lw.w_o, 0, tensor_ptr(to, cfg.q_dim(), cfg.hidden_dim), to.type, cfg.hidden_dim, cfg.q_dim(), opts.num_threads);
 
         // Fuse [Wgate; Wup] -> w_gate_up [2 * inter_dim, hidden_dim]
         const auto& tg = tensors.at(lp + "ffn_gate.weight");
         const auto& tu = tensors.at(lp + "ffn_up.weight");
-        allocate_quant_matrix(lw.w_gate_up, 2 * cfg.intermediate_dim, cfg.hidden_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_gate_up, 0, tensor_ptr(tg), tg.type, cfg.intermediate_dim, cfg.hidden_dim, opts.num_threads);
-        pack_ggml_into_quant_matrix(lw.w_gate_up, cfg.intermediate_dim, tensor_ptr(tu), tu.type, cfg.intermediate_dim, cfg.hidden_dim, opts.num_threads);
+        allocate_quant_matrix(lw.w_gate_up, 2 * cfg.intermediate_dim, cfg.hidden_dim, format({tg.type, tu.type}));
+        pack_ggml_into_quant_matrix(lw.w_gate_up, 0, tensor_ptr(tg, cfg.hidden_dim, cfg.intermediate_dim), tg.type, cfg.intermediate_dim, cfg.hidden_dim, opts.num_threads);
+        pack_ggml_into_quant_matrix(lw.w_gate_up, cfg.intermediate_dim, tensor_ptr(tu, cfg.hidden_dim, cfg.intermediate_dim), tu.type, cfg.intermediate_dim, cfg.hidden_dim, opts.num_threads);
 
         const auto& td = tensors.at(lp + "ffn_down.weight");
-        allocate_quant_matrix(lw.w_down, cfg.hidden_dim, cfg.intermediate_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_down, 0, tensor_ptr(td), td.type, cfg.hidden_dim, cfg.intermediate_dim, opts.num_threads);
+        allocate_quant_matrix(lw.w_down, cfg.hidden_dim, cfg.intermediate_dim, format({td.type}));
+        pack_ggml_into_quant_matrix(lw.w_down, 0, tensor_ptr(td, cfg.intermediate_dim, cfg.hidden_dim), td.type, cfg.hidden_dim, cfg.intermediate_dim, opts.num_threads);
     }
 
     if (opts.verbose) {
@@ -644,6 +702,9 @@ void ModelLoader::load_safetensors_dir(
     ModelWeights& out_weights,
     Tokenizer& out_tokenizer,
     const LoadOptions& opts) {
+    if (opts.target_dtype != WeightDType::AUTO && opts.target_dtype != WeightDType::FP16 &&
+        opts.target_dtype != WeightDType::Q4_G32)
+        throw std::runtime_error("Safetensors supports AUTO, FP16 or Q4_G32");
     const double t0 = now_ms();
     const std::string base = (!dir_path.empty() && dir_path.back() == '/')
                                  ? dir_path.substr(0, dir_path.size() - 1)
@@ -723,7 +784,7 @@ void ModelLoader::load_safetensors_dir(
         if (mf.size < 8) throw std::runtime_error("Corrupt safetensors file: " + shard_files[s]);
         uint64_t hdr_len = 0;
         std::memcpy(&hdr_len, mf.data, 8);
-        if (8 + hdr_len > mf.size) throw std::runtime_error("Safetensors header out of bounds");
+        if (hdr_len > mf.size - 8) throw std::runtime_error("Safetensors header out of bounds");
 
         std::string_view hdr_sv(reinterpret_cast<const char*>(mf.data + 8), static_cast<size_t>(hdr_len));
         JsonValue jhdr = parse_json(hdr_sv);
@@ -740,6 +801,9 @@ void ModelLoader::load_safetensors_dir(
             else continue;
 
             uint64_t off0 = static_cast<uint64_t>(v["data_offsets"][0].as_int(0));
+            uint64_t off1 = static_cast<uint64_t>(v["data_offsets"][1].as_int(0));
+            if (off1 < off0 || off1 > mf.size - 8 - hdr_len)
+                throw std::runtime_error("Safetensors extent out of range: " + k);
             ref.ptr = data_start + off0;
             for (size_t d = 0; d < v["shape"].size(); ++d) {
                 ref.shape.push_back(static_cast<uint64_t>(v["shape"][d].as_int(1)));
@@ -844,6 +908,9 @@ void ModelLoader::build_synthetic_model(
     WeightDType dtype,
     uint64_t seed) {
     ModelConfig& cfg = out_weights.config;
+    if (dtype == WeightDType::AUTO) dtype = WeightDType::Q4_G32;
+    if (dtype != WeightDType::FP16 && dtype != WeightDType::Q4_G32)
+        throw std::runtime_error("Synthetic models support FP16 or Q4_G32");
     cfg.model_name = "carbon-" + preset;
     cfg.arch = "qwen2";
     cfg.rope_is_neox = true;
@@ -861,24 +928,24 @@ void ModelLoader::build_synthetic_model(
         cfg.vocab_size = 1024;
         cfg.max_seq_len = 2048;
     } else if (preset == "0.5b") {
-        // Exact Qwen2.5-0.5B Transformer dimensions (with 32000 vocab or full 151936; 32000 fits fast init)
+        // Exact Qwen2.5-0.5B Transformer dimensions (full 151936 vocab)
         cfg.num_layers = 24;
         cfg.hidden_dim = 896;
         cfg.intermediate_dim = 4864;
         cfg.num_q_heads = 14;
         cfg.num_kv_heads = 2;
         cfg.head_dim = 64;
-        cfg.vocab_size = 32000;
+        cfg.vocab_size = 151936;
         cfg.max_seq_len = 8192;
     } else if (preset == "1.5b") {
-        // Exact Qwen2.5-1.5B / Llama-3.2-1B class dimensions
+        // Exact Qwen2.5-1.5B Transformer dimensions (full 151936 vocab)
         cfg.num_layers = 28;
         cfg.hidden_dim = 1536;
         cfg.intermediate_dim = 8960;
         cfg.num_q_heads = 12;
         cfg.num_kv_heads = 2;
         cfg.head_dim = 128;
-        cfg.vocab_size = 32000;
+        cfg.vocab_size = 151936;
         cfg.max_seq_len = 8192;
     } else if (preset == "3b") {
         // Exact Llama-3.2-3B architecture dimensions
@@ -1029,7 +1096,12 @@ void ModelLoader::save_gguf(
         t.rows = rows;
         t.cols = m.cols;
         t.n_dims = 2;
-        if (m.dtype == WeightDType::FP16) {
+        if (is_k_quant(m.dtype)) {
+            t.ggml_type = static_cast<GGMLType>(m.dtype);
+            const size_t stride = ggml_row_bytes(t.ggml_type, m.cols);
+            const auto* begin = m.data.ptr + row_off * stride;
+            t.payload.assign(begin, begin + rows * stride);
+        } else if (m.dtype == WeightDType::FP16) {
             t.ggml_type = GGML_TYPE_F16;
             t.payload.resize(static_cast<size_t>(rows) * m.cols * 2);
             std::memcpy(t.payload.data(),

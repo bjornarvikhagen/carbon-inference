@@ -2,6 +2,7 @@
 #include <thread>
 
 #include "backend.h"
+#include <numeric>
 
 namespace carbon {
 
@@ -205,6 +206,8 @@ public:
     void forward(const RaggedBatchInput& input, int32_t* out_greedy_ids) override {
         const uint32_t M = input.total_tokens;
         if (M == 0) return;
+        if (M > max_batch_tokens_ || input.num_logit_tokens > max_seqs_ || input.num_seqs > max_seqs_)
+            throw std::runtime_error("NEON batch exceeds initialized capacity");
 
         const uint32_t H = cfg_.hidden_dim;
         const uint32_t QDim = cfg_.q_dim();
@@ -218,7 +221,9 @@ public:
         for (uint32_t m = 0; m < M; ++m) {
             int32_t tok = input.token_ids[m];
             float* dst = act_x_.data() + static_cast<size_t>(m) * H;
-            if (emb.dtype == WeightDType::FP16) {
+            if (is_k_quant(emb.dtype)) {
+                unpack_k_row(emb, tok, dst);
+            } else if (emb.dtype == WeightDType::FP16) {
                 const uint16_t* src = emb.data.as<uint16_t>() + static_cast<size_t>(tok) * H;
                 for (uint32_t i = 0; i < H; ++i) dst[i] = fp16_to_fp32(src[i]);
             } else {
@@ -457,7 +462,17 @@ private:
             const uint32_t n_end = std::min(N, n_start + kChunk);
             for (uint32_t n = n_start; n < n_end; ++n) {
                 const float b_val = bias ? bias[n] : 0.0f;
-                if (w.dtype == WeightDType::Q4_G32) {
+                if (is_k_quant(w.dtype)) {
+                    thread_local std::vector<float> row;
+                    row.resize(K);
+                    unpack_k_row(w, n, row.data());
+                    for (uint32_t m = 0; m < M; ++m) {
+                        auto idx = size_t(m) * N + n;
+                        float v = std::inner_product(row.begin(), row.end(), x + size_t(m) * K, b_val);
+                        if (residual) v += residual[idx];
+                        y[idx] = fp16_to_fp32(fp32_to_fp16(v));
+                    }
+                } else if (w.dtype == WeightDType::Q4_G32) {
                     const uint8_t* q_row = w.data.as<uint8_t>() + static_cast<size_t>(n) * (K / 2);
                     const uint16_t* s_row = w.scales.as<uint16_t>() + static_cast<size_t>(n) * (K / 32);
                     for (uint32_t m = 0; m < M; ++m) {
@@ -490,11 +505,21 @@ private:
             const uint32_t r_start = c * kChunk;
             const uint32_t r_end = std::min(inter_dim, r_start + kChunk);
             for (uint32_t r = r_start; r < r_end; ++r) {
+                thread_local std::vector<float> gate, up;
+                if (is_k_quant(w_gu.dtype)) {
+                    gate.resize(K);
+                    up.resize(K);
+                    unpack_k_row(w_gu, r, gate.data());
+                    unpack_k_row(w_gu, r + inter_dim, up.data());
+                }
                 for (uint32_t m = 0; m < M; ++m) {
                     const float* xm = x + static_cast<size_t>(m) * K;
                     float gv = 0.0f;
                     float uv = 0.0f;
-                    if (w_gu.dtype == WeightDType::Q4_G32) {
+                    if (is_k_quant(w_gu.dtype)) {
+                        gv = std::inner_product(gate.begin(), gate.end(), xm, 0.0f);
+                        uv = std::inner_product(up.begin(), up.end(), xm, 0.0f);
+                    } else if (w_gu.dtype == WeightDType::Q4_G32) {
                         const uint8_t* qg = w_gu.data.as<uint8_t>() + static_cast<size_t>(r) * (K / 2);
                         const uint16_t* sg = w_gu.scales.as<uint16_t>() + static_cast<size_t>(r) * (K / 32);
                         const uint8_t* qu = w_gu.data.as<uint8_t>() + static_cast<size_t>(r + inter_dim) * (K / 2);

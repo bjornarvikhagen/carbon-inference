@@ -285,7 +285,7 @@ kernel void q4_gemv_m1(
     }
 }
 
-// Batched Q4 GEMV for M = 2..7 concurrent decode tokens!
+// Batched Q4 GEMV for M = 2..8 concurrent decode tokens!
 // Reads weight matrix ONCE from DRAM and projects all M tokens simultaneously in registers!
 kernel void q4_gemv_batched(
     device const half* x             [[buffer(0)]],
@@ -1717,3 +1717,213 @@ kernel void argmax_fp16(
         }
     }
 }
+
+// GGML K blocks. A lane reads 16 contiguous weights, the smallest Q6_K scale
+// group. Keep the block scales in float until the FP16 activation boundary.
+constant uint kFormat [[function_constant(0)]];
+constant bool kSwiGLU [[function_constant(1)]];
+struct KValues { half4 v[4]; };
+
+inline KValues read_k16(device const uchar* data, device const half* scales, uint row, uint K, uint k) {
+    ulong block = (ulong(row) * K + k) >> 8;
+    uint i = k & 255;
+    KValues result;
+    if (kFormat == 1) {
+        ulong group = (ulong(row) * K + k) / 32;
+        device const uchar4* q = reinterpret_cast<device const uchar4*>(data + group*16);
+        float d = float(scales[group]);
+        for (uint j=0; j<4; ++j)
+            result.v[j] = half4((float4((q[j] >> ((k&16)/4)) & 15) - 8.0f) * d);
+    } else if (kFormat == 12) {
+        device const uchar* b = data + block * 144;
+        device const uchar* s = b + 4;
+        uint g = i >> 5;
+        uint scale = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
+        uint minimum = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
+        float2 factors = float2(*reinterpret_cast<device const half2*>(b)) * float2(scale, minimum);
+        device const uchar4* q = reinterpret_cast<device const uchar4*>(b + 16 + (g/2)*32 + (i&31));
+        for (uint j=0; j<4; ++j)
+            result.v[j] = half4(float4((q[j] >> ((g&1)*4)) & 15) * factors.x - factors.y);
+    } else {
+        // Q6_K has a 210-byte stride. Only two-byte alignment is guaranteed.
+        device const uchar* b = data + block * 210;
+        uint h = i >> 7, g = (i >> 5) & 3;
+        float d = float(*reinterpret_cast<device const half*>(b+208)) * float(as_type<char>(b[192+i/16]));
+        device const packed_ushort2* lo = reinterpret_cast<device const packed_ushort2*>(b + h*64 + (g&1)*32 + (i&31));
+        device const packed_ushort2* hi = reinterpret_cast<device const packed_ushort2*>(b + 128 + h*32 + (i&31));
+        for (uint j=0; j<4; ++j) {
+            uchar4 l = (as_type<uchar4>(lo[j]) >> ((g/2)*4)) & 15;
+            uchar4 u = (as_type<uchar4>(hi[j]) >> (g*2)) & 3;
+            result.v[j] = half4((float4(l | (u << 4)) - 32.0f) * d);
+        }
+    }
+    return result;
+}
+
+kernel void k_embedding(device const int* ids [[buffer(0)]],
+                        device const uchar* data [[buffer(1)]],
+                        device half4* out [[buffer(2)]],
+                        constant uint& K [[buffer(3)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x * 16 >= K) return;
+    KValues w = read_k16(data, nullptr, ids[gid.y], K, gid.x*16);
+    for (uint j=0; j<4; ++j) out[gid.y*(K/4) + gid.x*4 + j] = w.v[j];
+}
+
+struct KShape { uint M, N, K, flags; };
+#define K_LINEAR_ARGS \
+    device const half4* x [[buffer(0)]], device const uchar* data [[buffer(1)]], \
+    device const float* bias [[buffer(2)]], device const half* residual [[buffer(3)]], \
+    device half* y [[buffer(4)]], constant KShape& shape [[buffer(5)]], \
+    device const half* scales [[buffer(6)]], \
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+
+inline void k_store(float a, float u, uint m, uint n, constant KShape& shape,
+                    device const float* bias, device const half* residual, device half* y) {
+    uint idx = m * shape.N + n;
+    if (kSwiGLU) a = (a / (1.0f + exp(-a))) * u;
+    if (shape.flags & 1) a += bias[n];
+    if (shape.flags & 2) a += float(residual[idx]);
+    y[idx] = half(a);
+}
+
+// No threadgroup cache or barriers in the decode path.
+// Consume both nibbles of every Q4_K byte together. Factor out the
+// block scales from the dot product and share the activation sums.
+inline float k4_pair(device const uchar* data, uint row, uint K, uint t,
+                     float4 xl, float4 xh, float2 sums) {
+    device const uchar* b = data + (ulong(row)*(K/256) + t/32)*144;
+    uint g = ((t/8)&3)*2;
+    device const uchar* s = b+4;
+    uchar2 sc, mn;
+    if (g<4) {
+        sc = uchar2(s[g],s[g+1]) & 63;
+        mn = uchar2(s[g+4],s[g+5]) & 63;
+    } else {
+        uchar2 l = uchar2(s[g+4],s[g+5]);
+        sc = (l & 15) | ((uchar2(s[g-4],s[g-3]) >> 6) << 4);
+        mn = (l >> 4) | ((uchar2(s[g],s[g+1]) >> 6) << 4);
+    }
+    uchar4 q = reinterpret_cast<device const uchar4*>(b+16)[t%32];
+    float2 factors = float2(*reinterpret_cast<device const half2*>(b));
+    float2 prod(dot(xl,float4(q&15)),dot(xh,float4(q>>4)));
+    return factors.x * dot(float2(sc),prod) - factors.y * dot(float2(mn),sums);
+}
+
+kernel void k_paired(K_LINEAR_ARGS) {
+    uint n=group.x*4+tid/32, lane=tid%32;
+    if (n>=shape.N) return;
+    float a=0, u=0;
+    for (uint t=lane; t<shape.K/8; t+=32) {
+        uint p=(t/8)*16 + t%8;
+        float4 xl=float4(x[p]), xh=float4(x[p+8]);
+        float2 sums(dot(xl,float4(1)),dot(xh,float4(1)));
+        a+=k4_pair(data,n,shape.K,t,xl,xh,sums);
+        if (kSwiGLU) u+=k4_pair(data,n+shape.N,shape.K,t,xl,xh,sums);
+    }
+    float g=simd_sum(a), v=kSwiGLU ? simd_sum(u) : 0;
+    if (lane==0) k_store(g,v,0,n,shape,bias,residual,y);
+}
+
+kernel void k_single(K_LINEAR_ARGS) {
+    uint n = group.x*4 + tid/32, lane = tid%32;
+    if (n >= shape.N) return;
+    float4 a(0), u(0);
+    for (uint k=lane*16; k<shape.K; k+=512) {
+        KValues w = read_k16(data,scales,n,shape.K,k), up;
+        if (kSwiGLU) up = read_k16(data,scales,n+shape.N,shape.K,k);
+        for (uint j=0; j<4; ++j) {
+            float4 v = float4(x[k/4+j]);
+            a += v * float4(w.v[j]);
+            if (kSwiGLU) u += v * float4(up.v[j]);
+        }
+    }
+    float g = simd_sum(dot(a,float4(1))), v = kSwiGLU ? simd_sum(dot(u,float4(1))) : 0;
+    if (lane == 0) k_store(g,v,0,n,shape,bias,residual,y);
+}
+
+kernel void k_gemv(K_LINEAR_ARGS) {
+    uint n = group.x*4 + tid/32, lane = tid%32;
+    if (n >= shape.N) return;
+    float a[8] = {}, u[8] = {};
+    for (uint k=lane*16; k<shape.K; k+=512) {
+        KValues w = read_k16(data,scales,n,shape.K,k), up;
+        if (kSwiGLU) up = read_k16(data,scales,n+shape.N,shape.K,k);
+        for (uint m=0; m<8; ++m) {
+            if (m>=shape.M) break;
+            for (uint j=0; j<4; ++j) {
+                float4 v = float4(x[(m*shape.K+k)/4+j]);
+                a[m] += dot(v,float4(w.v[j]));
+                if (kSwiGLU) u[m] += dot(v,float4(up.v[j]));
+            }
+        }
+    }
+    for (uint m=0; m<shape.M; ++m) {
+        float g = simd_sum(a[m]), v = kSwiGLU ? simd_sum(u[m]) : 0;
+        if (lane == 0) k_store(g,v,m,n,shape,bias,residual,y);
+    }
+}
+
+// Four SIMD groups cover a 16x64 or 64x64 tile. Scratch for the epilogue
+// holds just one 8x8 fragment per SIMD group, including in the fused path.
+template<uint BM>
+kernel void k_gemm(K_LINEAR_ARGS) {
+    constexpr uint R = BM == 16 ? 2 : 4;
+    constexpr uint C = BM == 16 ? 2 : 4;
+    alignas(16) threadgroup half xs[BM][40], ws[64][40], us[64][40];
+    alignas(16) threadgroup float ga[256], ua[256];
+    uint sg = tid/32, lane = tid%32;
+    uint m0 = group.y*BM, n0 = group.x*64;
+    uint sm = BM == 16 ? 0 : (sg/2)*32, sn = BM == 16 ? sg*16 : (sg%2)*32;
+    simdgroup_matrix<float,8,8> a[R][C], u[R][C];
+    for (uint r=0;r<R;++r) for (uint c=0;c<C;++c) {
+        a[r][c] = make_filled_simdgroup_matrix<float,8,8>(0);
+        if (kSwiGLU) u[r][c] = make_filled_simdgroup_matrix<float,8,8>(0);
+    }
+    for (uint k=0;k<shape.K;k+=32) {
+        for (uint t=tid;t<BM*8;t+=128) {
+            uint m=m0+t/8;
+            *reinterpret_cast<threadgroup half4*>(&xs[t/8][(t%8)*4]) =
+                m<shape.M ? x[(m*shape.K+k)/4+t%8] : half4(0);
+        }
+        uint n=n0+tid/2, off=(tid%2)*16;
+        KValues w={}, up={};
+        if (n<shape.N) {
+            w=read_k16(data,scales,n,shape.K,k+off);
+            if (kSwiGLU) up=read_k16(data,scales,n+shape.N,shape.K,k+off);
+        }
+        for (uint j=0;j<4;++j) {
+            *reinterpret_cast<threadgroup half4*>(&ws[tid/2][off+j*4]) = w.v[j];
+            if (kSwiGLU) *reinterpret_cast<threadgroup half4*>(&us[tid/2][off+j*4]) = up.v[j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk=0;kk<32;kk+=8) {
+            simdgroup_matrix<half,8,8> v[R], b;
+            for (uint r=0;r<R;++r) simdgroup_load(v[r],&xs[sm+r*8][kk],40);
+            for (uint c=0;c<C;++c) {
+                simdgroup_load(b,&ws[sn+c*8][kk],40,ulong2(0),true);
+                for (uint r=0;r<R;++r) simdgroup_multiply_accumulate(a[r][c],v[r],b,a[r][c]);
+                if (kSwiGLU) {
+                    simdgroup_load(b,&us[sn+c*8][kk],40,ulong2(0),true);
+                    for (uint r=0;r<R;++r) simdgroup_multiply_accumulate(u[r][c],v[r],b,u[r][c]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r=0;r<R;++r) for (uint c=0;c<C;++c) {
+        simdgroup_store(a[r][c],ga+64*sg,8);
+        if (kSwiGLU) simdgroup_store(u[r][c],ua+64*sg,8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t=lane;t<64;t+=32) {
+            uint m=m0+sm+r*8+t/8, n=n0+sn+c*8+t%8;
+            if (m<shape.M && n<shape.N)
+                k_store(ga[64*sg+t],kSwiGLU?ua[64*sg+t]:0,m,n,shape,bias,residual,y);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template [[host_name("k_gemm16")]] kernel void k_gemm<16>(K_LINEAR_ARGS);
+template [[host_name("k_gemm64")]] kernel void k_gemm<64>(K_LINEAR_ARGS);
+#undef K_LINEAR_ARGS

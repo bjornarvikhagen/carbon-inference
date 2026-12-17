@@ -7,7 +7,7 @@
 namespace carbon {
 
 struct LoadOptions {
-    WeightDType target_dtype = WeightDType::Q4_G32; // Quantize/pack weights into Q4_G32 or FP16
+    WeightDType target_dtype = WeightDType::AUTO;   // AUTO keeps Q4_0 and K blocks, expands mixed fused projections to FP16
     uint32_t max_seq_len_override = 0;              // Optional context limit override
     int num_threads = 8;                            // Parallel weight quantization/packing threads
     bool verbose = true;

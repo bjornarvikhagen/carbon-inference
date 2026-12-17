@@ -128,7 +128,7 @@ struct AlignedBuffer {
     const T* as() const { return reinterpret_cast<const T*>(ptr); }
 };
 
-// Linear weight matrix [rows, cols] in either FP16 or Q4_G32 SoA format
+// Linear weight matrix [rows, cols] in FP16, group-32 or raw GGML K blocks
 struct QuantMatrix {
     uint32_t rows = 0;
     uint32_t cols = 0;
@@ -141,17 +141,28 @@ struct QuantMatrix {
     AlignedBuffer scales;  // q4 fp16 scales (empty for FP16)
 
     size_t memory_bytes() const {
+        if (rows == 0 || cols == 0) return 0;
+        if (is_k_quant(dtype)) return size_t(rows) * (cols / 256) * (dtype == WeightDType::Q4_K ? 144 : 210);
         if (dtype == WeightDType::FP16) {
             return static_cast<size_t>(rows) * cols * sizeof(uint16_t);
+        } else if (dtype == WeightDType::Q8_G32) {
+            return static_cast<size_t>(rows) * cols +
+                   (static_cast<size_t>(rows) * (cols / Q4_GROUP_SIZE)) * sizeof(uint16_t);
+        } else if (dtype == WeightDType::Q4_A32) {
+            return (static_cast<size_t>(rows) * cols) / 2 +
+                   (static_cast<size_t>(rows) * (cols / Q4_GROUP_SIZE)) * sizeof(uint32_t);
         }
         return (static_cast<size_t>(rows) * cols) / 2 +
                (static_cast<size_t>(rows) * (cols / Q4_GROUP_SIZE)) * sizeof(uint16_t);
     }
 };
 
+void unpack_k_row(const QuantMatrix& w, uint32_t row, float* dst);
+
 struct LayerWeights {
     AlignedBuffer attn_norm;       // [hidden_dim] float32 (or fp16; float32 for exact norm scale)
-    QuantMatrix w_qkv;             // Fused [q_dim + 2*kv_dim, hidden_dim]
+    QuantMatrix w_qkv;             // Fused [q_dim + 2*kv_dim, hidden_dim] or [q_dim + kv_dim, hidden_dim] if w_v separate
+    QuantMatrix w_v;               // Optional separate [kv_dim, hidden_dim] when Wv precision differs (e.g. Q4_K_M)
     AlignedBuffer b_qkv;           // Optional [q_dim + 2*kv_dim] float32 (Qwen2.5)
     AlignedBuffer q_norm;          // Optional [head_dim] float32 (Qwen3)
     AlignedBuffer k_norm;          // Optional [head_dim] float32 (Qwen3)
@@ -166,20 +177,25 @@ struct LayerWeights {
 
 struct ModelWeights {
     ModelConfig config;
-    QuantMatrix tok_embeddings;    // [vocab_size, hidden_dim] (FP16 or Q4_G32)
+    QuantMatrix tok_embeddings;    // [vocab_size, hidden_dim] (FP16, Q4_G32, Q4_A32, or Q8_G32)
     std::vector<LayerWeights> layers;
     AlignedBuffer final_norm;      // [hidden_dim] float32
     QuantMatrix lm_head;           // [vocab_size, hidden_dim] (if tied, shares/aliases tok_embeddings)
     bool lm_head_tied = false;
     AlignedBuffer rope_inv_freq;   // [head_dim / 2] float32
 
+    // Memory telemetry captured during load
+    size_t load_peak_rss_bytes = 0;
+    size_t load_steady_rss_bytes = 0;
+
     size_t total_weight_bytes() const {
-        size_t total = tok_embeddings.memory_bytes() + final_norm.size_bytes;
+        size_t total = tok_embeddings.memory_bytes() + size_t(config.hidden_dim) * sizeof(float);
         if (!lm_head_tied) total += lm_head.memory_bytes();
         for (const auto& l : layers) {
-            total += l.w_qkv.memory_bytes() + l.w_o.memory_bytes() +
+            total += l.w_qkv.memory_bytes() + l.w_v.memory_bytes() + l.w_o.memory_bytes() +
                      l.w_gate_up.memory_bytes() + l.w_down.memory_bytes() +
-                     static_cast<size_t>(config.hidden_dim) * 8;
+                     sizeof(float) * (size_t(config.hidden_dim) * 2 +
+                         (l.b_qkv.ptr ? config.qkv_dim() : 0) + (l.q_norm.ptr ? 2 * config.head_dim : 0));
         }
         return total;
     }

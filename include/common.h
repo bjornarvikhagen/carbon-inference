@@ -25,6 +25,9 @@
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 namespace carbon {
 
@@ -40,6 +43,25 @@ inline uint64_t now_us() {
     using Clock = std::chrono::steady_clock;
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count());
+}
+
+struct ProcessMemoryInfo {
+    size_t rss_bytes = 0;
+    size_t peak_rss_bytes = 0;
+};
+
+inline ProcessMemoryInfo get_process_memory() {
+    ProcessMemoryInfo out;
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        out.rss_bytes = static_cast<size_t>(info.resident_size);
+        out.peak_rss_bytes = static_cast<size_t>(info.resident_size_max);
+    }
+#endif
+    return out;
 }
 
 // ============================================================================
@@ -126,9 +148,32 @@ inline uint16_t bf16_to_fp16(uint16_t bf16_bits) {
 //   - scales: [rows, cols / 32] uint16_t (FP16 group scales d, where w_i = d * (nibble_i - 8))
 enum class WeightDType : uint8_t {
     FP16 = 0,
-    Q4_G32 = 1,
+    Q4_G32 = 1,   // Symmetric 4-bit group-32:  w = d * (nibble - 8), scales = uint16_t FP16
     FP32 = 2,
+    Q4_A32 = 3,   // Asymmetric 4-bit group-32: w = d * nibble + m, scales = uint32_t packed (half d, half m)
+    Q8_G32 = 4,   // Symmetric 8-bit group-32:  w = d * int8_t, scales = uint16_t FP16
+    Q4_K = 12,    // Raw GGML blocks with in-band scales and minima
+    Q6_K = 14,
+    AUTO = 255,   // Preserve native GGUF tensor precision per tensor
 };
+
+inline const char* weight_dtype_name(WeightDType dt) {
+    switch (dt) {
+        case WeightDType::FP16: return "FP16";
+        case WeightDType::Q4_G32: return "Q4_G32";
+        case WeightDType::FP32: return "FP32";
+        case WeightDType::Q4_A32: return "Q4_A32";
+        case WeightDType::Q8_G32: return "Q8_G32";
+        case WeightDType::Q4_K: return "Q4_K";
+        case WeightDType::Q6_K: return "Q6_K";
+        case WeightDType::AUTO: return "AUTO";
+    }
+    return "UNKNOWN";
+}
+
+inline bool is_k_quant(WeightDType dtype) {
+    return dtype == WeightDType::Q4_K || dtype == WeightDType::Q6_K;
+}
 
 enum class KVDType : uint8_t {
     FP16 = 0,
@@ -170,6 +215,68 @@ inline void dequantize_block_q4_32(const uint8_t* qs16, uint16_t scale_fp16, flo
         const int v1 = (qs16[j] >> 4) - 8;
         dst32[j] = static_cast<float>(v0) * d;
         dst32[j + 16] = static_cast<float>(v1) * d;
+    }
+}
+
+inline uint32_t pack_half2_u32(float lo, float hi) {
+    uint32_t d = fp32_to_fp16(lo);
+    uint32_t m = fp32_to_fp16(hi);
+    return d | (m << 16);
+}
+
+inline void unpack_half2_u32(uint32_t packed, float& lo, float& hi) {
+    lo = fp16_to_fp32(static_cast<uint16_t>(packed & 0xFFFFu));
+    hi = fp16_to_fp32(static_cast<uint16_t>(packed >> 16));
+}
+
+// Quantize 32 float weights into 16 packed nibbles + packed (half d, half min) so w = d * q + m
+inline void quantize_block_q4_a32(const float* src32, uint8_t* dst_qs16, uint32_t* dst_dm_half2) {
+    float min_v = src32[0];
+    float max_v = src32[0];
+    for (int i = 1; i < 32; ++i) {
+        min_v = std::min(min_v, src32[i]);
+        max_v = std::max(max_v, src32[i]);
+    }
+    const float d = (max_v - min_v) / 15.0f;
+    *dst_dm_half2 = pack_half2_u32(d, min_v);
+    float d_round = 0.0f, m_round = 0.0f;
+    unpack_half2_u32(*dst_dm_half2, d_round, m_round);
+    const float id = (d_round != 0.0f) ? (1.0f / d_round) : 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        int xi0 = std::clamp(static_cast<int>(std::round((src32[j] - m_round) * id)), 0, 15);
+        int xi1 = std::clamp(static_cast<int>(std::round((src32[j + 16] - m_round) * id)), 0, 15);
+        dst_qs16[j] = static_cast<uint8_t>((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
+    }
+}
+
+inline void dequantize_block_q4_a32(const uint8_t* qs16, uint32_t dm_half2, float* dst32) {
+    float d = 0.0f, m = 0.0f;
+    unpack_half2_u32(dm_half2, d, m);
+    for (int j = 0; j < 16; ++j) {
+        dst32[j] = static_cast<float>(qs16[j] & 0x0F) * d + m;
+        dst32[j + 16] = static_cast<float>(qs16[j] >> 4) * d + m;
+    }
+}
+
+// Quantize 32 float weights into 32 int8_t + 1 FP16 scale (GGUF Q8_0 compatible)
+inline void quantize_block_q8_32(const float* src32, int8_t* dst_qs32, uint16_t* dst_scale_fp16) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        amax = std::max(amax, std::fabs(src32[i]));
+    }
+    const float d = amax / 127.0f;
+    *dst_scale_fp16 = fp32_to_fp16(d);
+    const float d_round = fp16_to_fp32(*dst_scale_fp16);
+    const float id = (d_round != 0.0f) ? (1.0f / d_round) : 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        dst_qs32[i] = static_cast<int8_t>(std::clamp(static_cast<int>(std::round(src32[i] * id)), -127, 127));
+    }
+}
+
+inline void dequantize_block_q8_32(const int8_t* qs32, uint16_t scale_fp16, float* dst32) {
+    const float d = fp16_to_fp32(scale_fp16);
+    for (int i = 0; i < 32; ++i) {
+        dst32[i] = static_cast<float>(qs32[i]) * d;
     }
 }
 

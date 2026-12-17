@@ -355,6 +355,8 @@ void HttpServer::handle_client(int client_fd) {
                << ",\"recent_tok_per_s\":" << m.recent_tok_per_s
                << ",\"kv_total_blocks\":" << m.kv_total_blocks
                << ",\"kv_used_blocks\":" << m.kv_used_blocks
+               << ",\"rss_mib\":" << m.rss_mb
+               << ",\"peak_rss_mib\":" << m.peak_rss_mb
                << ",\"kv_utilization_pct\":" << kv_pct << "}";
             send_json_response(client_fd, 200, "OK", ss.str(), req.keep_alive);
             if (!req.keep_alive) break;
@@ -397,7 +399,7 @@ void HttpServer::handle_client(int client_fd) {
             } else {
                 const auto& pval = jbody["prompt"];
                 if (pval.is_string()) {
-                    prompt_ids = engine_.tokenizer().encode(pval.as_string(), true);
+                    prompt_ids = engine_.tokenizer().encode(pval.as_string(), engine_.tokenizer().add_bos_token());
                 } else if (pval.is_array()) {
                     prompt_ids.reserve(pval.size());
                     for (size_t i = 0; i < pval.size(); ++i) {

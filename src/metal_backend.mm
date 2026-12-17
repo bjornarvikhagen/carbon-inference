@@ -2,6 +2,8 @@
 #import <Metal/Metal.h>
 
 #include <fstream>
+#include <map>
+#include <tuple>
 #include <sstream>
 
 #include "backend.h"
@@ -11,7 +13,9 @@ namespace carbon {
 
 namespace {
 
+constexpr uint32_t kMaxSplits = 128;
 struct LayerGPUBuffers {
+    WeightDType qkv, o, gate_up, down;
     id<MTLBuffer> attn_norm = nil;
     id<MTLBuffer> w_qkv_data = nil;
     id<MTLBuffer> w_qkv_scales = nil;
@@ -34,15 +38,18 @@ struct LayerGPUBuffers {
 
 id<MTLBuffer> wrap_aligned_nocopy(id<MTLDevice> dev, const AlignedBuffer& buf) {
     if (!buf.ptr || buf.size_bytes == 0) return nil;
+    // These buffers contain immutable model weights. They have no GPU producers.
+    // Keep writable activations and KV pages tracked across dispatches.
+    const MTLResourceOptions options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
     id<MTLBuffer> mtl_buf = [dev newBufferWithBytesNoCopy:const_cast<uint8_t*>(buf.ptr)
                                                    length:buf.size_bytes
-                                                  options:MTLResourceStorageModeShared
+                                                  options:options
                                               deallocator:nil];
     if (!mtl_buf) {
         // Fallback copy if alignment wasn't accepted by OS
         mtl_buf = [dev newBufferWithBytes:buf.ptr
                                    length:buf.size_bytes
-                                  options:MTLResourceStorageModeShared];
+                                  options:options];
     }
     return mtl_buf;
 }
@@ -75,6 +82,10 @@ public:
         uint32_t max_batch_tokens,
         uint32_t max_seqs) override {
         cfg_ = weights.config;
+        if (!cfg_.num_q_heads || !cfg_.num_kv_heads || cfg_.num_q_heads % cfg_.num_kv_heads ||
+            !cfg_.head_dim || cfg_.head_dim > 256 || cfg_.head_dim % 4 || cfg_.hidden_dim % 32 ||
+            cfg_.q_dim() % 32 || cfg_.intermediate_dim % 32)
+            throw std::runtime_error("Unsupported Metal attention or matrix dimensions");
         num_kv_blocks_ = num_kv_blocks;
         max_batch_tokens_ = max_batch_tokens;
         max_seqs_ = max_seqs;
@@ -109,12 +120,13 @@ public:
             static_cast<size_t>(num_kv_blocks) * KV_BLOCK_SIZE * cfg_.kv_dim() * sizeof(uint16_t);
         kv_total_bytes_ = 0;
 
-        w_dtype_ = weights.layers.empty() ? WeightDType::Q4_G32 : weights.layers[0].w_qkv.dtype;
+        choices_.clear();
 
         for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
             const auto& src = weights.layers[l];
             auto& dst = layers_[l];
             dst.attn_norm = wrap_aligned_nocopy(device_, src.attn_norm);
+            dst.qkv = src.w_qkv.dtype;
             dst.w_qkv_data = wrap_aligned_nocopy(device_, src.w_qkv.data);
             dst.w_qkv_scales = wrap_aligned_nocopy(device_, src.w_qkv.scales);
             if (cfg_.has_qkv_bias) {
@@ -124,12 +136,15 @@ public:
                 dst.q_norm = wrap_aligned_nocopy(device_, src.q_norm);
                 dst.k_norm = wrap_aligned_nocopy(device_, src.k_norm);
             }
+            dst.o = src.w_o.dtype;
             dst.w_o_data = wrap_aligned_nocopy(device_, src.w_o.data);
             dst.w_o_scales = wrap_aligned_nocopy(device_, src.w_o.scales);
 
             dst.ffn_norm = wrap_aligned_nocopy(device_, src.ffn_norm);
+            dst.gate_up = src.w_gate_up.dtype;
             dst.w_gate_up_data = wrap_aligned_nocopy(device_, src.w_gate_up.data);
             dst.w_gate_up_scales = wrap_aligned_nocopy(device_, src.w_gate_up.scales);
+            dst.down = src.w_down.dtype;
             dst.w_down_data = wrap_aligned_nocopy(device_, src.w_down.data);
             dst.w_down_scales = wrap_aligned_nocopy(device_, src.w_down.scales);
 
@@ -158,11 +173,11 @@ public:
         act_final_norm_ = [device_ newBufferWithLength:max_seqs_ * cfg_.hidden_dim * sizeof(uint16_t)
                                                options:MTLResourceStorageModePrivate];
 
-        // Split-K FlashDecoding workspace (up to 16 splits per active sequence/head)
-        constexpr uint32_t kMaxSplits = 16;
-        splitk_ml_ = [device_ newBufferWithLength:static_cast<size_t>(max_seqs_) * cfg_.num_q_heads * kMaxSplits * 2 * sizeof(float)
+        // Split-K is only dispatched while active sequences * heads < 128.
+        const auto split_seqs = std::min(max_seqs_, 127u / cfg_.num_q_heads + 1);
+        splitk_ml_ = [device_ newBufferWithLength:static_cast<size_t>(split_seqs) * cfg_.num_q_heads * kMaxSplits * 2 * sizeof(float)
                                           options:MTLResourceStorageModePrivate];
-        splitk_acc_ = [device_ newBufferWithLength:static_cast<size_t>(max_seqs_) * cfg_.num_q_heads * kMaxSplits * cfg_.head_dim * sizeof(float)
+        splitk_acc_ = [device_ newBufferWithLength:static_cast<size_t>(split_seqs) * cfg_.num_q_heads * kMaxSplits * cfg_.head_dim * sizeof(float)
                                            options:MTLResourceStorageModePrivate];
 
         // Unified CPU/GPU shared I/O buffers
@@ -187,6 +202,7 @@ public:
         if (input.total_tokens > max_batch_tokens_) {
             throw std::runtime_error("RaggedBatchInput.total_tokens exceeds max_batch_tokens");
         }
+        if (input.num_logit_tokens > max_seqs_) throw std::runtime_error("Too many logits rows");
         if (input.num_seqs > max_seqs_) {
             throw std::runtime_error("RaggedBatchInput.num_seqs exceeds max_seqs");
         }
@@ -220,7 +236,7 @@ public:
         const bool use_splitk_decode =
             (max_q_len == 1) && (max_kv_len >= 128) && (input.num_seqs * cfg_.num_q_heads < 128);
         const uint32_t num_splits = use_splitk_decode
-                                        ? std::min(16u, (max_kv_len + 63u) / 64u)
+                                        ? std::min(kMaxSplits, (max_kv_len + 63u) / 64u)
                                         : 1u;
 
         @autoreleasepool {
@@ -239,7 +255,15 @@ public:
             const uint32_t total_qk_heads = cfg_.num_q_heads + cfg_.num_kv_heads;
 
             // 1. Token Embedding Lookup
-            if (emb_dtype_ == WeightDType::FP16) {
+            if (is_k_quant(emb_dtype_)) {
+                [enc setComputePipelineState:k_pipeline(emb_dtype_, false, Embedding)];
+                [enc setBuffer:buf_tokens_ offset:0 atIndex:0];
+                [enc setBuffer:emb_data_ offset:0 atIndex:1];
+                [enc setBuffer:act_x_ offset:0 atIndex:2];
+                [enc setBytes:&H length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((H/16 + 63)/64, M, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else if (emb_dtype_ == WeightDType::FP16) {
                 [enc setComputePipelineState:pso_emb_fp16_];
                 [enc setBuffer:buf_tokens_ offset:0 atIndex:0];
                 [enc setBuffer:emb_data_ offset:0 atIndex:1];
@@ -270,7 +294,7 @@ public:
                 encode_rmsnorm(enc, act_x_, lw.attn_norm, act_norm_, M, H, eps);
 
                 // 2b. Fused QKV Projection (+ optional Qwen2.5 bias)
-                encode_linear(enc, act_norm_, lw.w_qkv_data, lw.w_qkv_scales, w_dtype_,
+                encode_linear(enc, act_norm_, lw.w_qkv_data, lw.w_qkv_scales, lw.qkv,
                               cfg_.has_qkv_bias ? lw.b_qkv : nil, nil,
                               act_qkv_, M, QKVDim, H);
 
@@ -352,7 +376,7 @@ public:
                 }
 
                 // 2e. Output Projection + Fused In-Place Residual Add (act_x += Wo @ act_attn_out)
-                encode_linear(enc, act_attn_out_, lw.w_o_data, lw.w_o_scales, w_dtype_,
+                encode_linear(enc, act_attn_out_, lw.w_o_data, lw.w_o_scales, lw.o,
                               nil, act_x_, act_x_, M, H, QDim);
 
                 // 2f. Pre-FFN RMSNorm
@@ -360,10 +384,10 @@ public:
 
                 // 2g. Fused Gate + Up + SwiGLU Projection
                 encode_fused_gate_up_swiglu(enc, act_norm_, lw.w_gate_up_data, lw.w_gate_up_scales,
-                                            w_dtype_, act_ffn_, M, InterDim, H);
+                                            lw.gate_up, act_ffn_, M, InterDim, H);
 
                 // 2h. Down Projection + Fused In-Place Residual Add (act_x += Wdown @ act_ffn)
-                encode_linear(enc, act_ffn_, lw.w_down_data, lw.w_down_scales, w_dtype_,
+                encode_linear(enc, act_ffn_, lw.w_down_data, lw.w_down_scales, lw.down,
                               nil, act_x_, act_x_, M, H, InterDim);
             }
 
@@ -471,7 +495,7 @@ private:
     size_t kv_total_bytes_ = 0;
 
     WeightDType emb_dtype_ = WeightDType::FP16;
-    WeightDType w_dtype_ = WeightDType::Q4_G32;
+
     WeightDType lm_head_dtype_ = WeightDType::Q4_G32;
 
     id<MTLBuffer> dummy_buf_ = nil;
@@ -503,13 +527,15 @@ private:
     id<MTLBuffer> buf_logit_indices_ = nil;
     id<MTLBuffer> buf_greedy_out_ = nil;
 
-    id<MTLComputePipelineState> make_pso(const char* name) {
+    id<MTLComputePipelineState> make_pso(const char* name, MTLFunctionConstantValues* values = nil) {
         NSString* fn_name = [NSString stringWithUTF8String:name];
-        id<MTLFunction> fn = [library_ newFunctionWithName:fn_name];
-        if (!fn) {
-            throw std::runtime_error(std::string("Missing Metal kernel function: ") + name);
-        }
         NSError* err = nil;
+        id<MTLFunction> fn = values ? [library_ newFunctionWithName:fn_name constantValues:values error:&err]
+                                    : [library_ newFunctionWithName:fn_name];
+        if (!fn) {
+            throw std::runtime_error(std::string("Missing Metal kernel function: ") + name +
+                (err ? [[err localizedDescription] UTF8String] : ""));
+        }
         id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
             std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown error";
@@ -561,95 +587,162 @@ private:
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    void encode_linear(
-        id<MTLComputeCommandEncoder> enc,
-        id<MTLBuffer> x,
-        id<MTLBuffer> w_data,
-        id<MTLBuffer> w_scales,
-        WeightDType dtype,
-        id<MTLBuffer> bias,
-        id<MTLBuffer> residual,
-        id<MTLBuffer> y,
-        uint32_t M,
-        uint32_t N,
-        uint32_t K) {
+    enum Kernel { Vector, Tile16, Tile64, Embedding, Single, Paired, G32Vector, G32Tile };
+    static constexpr const char* names_[] = {"k_gemv",   "k_gemm16", "k_gemm64", "k_embedding",
+                                             "k_single", "k_paired", "g32_gemv", "g32_gemm16"};
+    using ShapeKey = std::tuple<WeightDType, bool, uint32_t, uint32_t, uint32_t>;
+    std::map<ShapeKey, Kernel> choices_;
+    id<MTLComputePipelineState> k_pipelines_[3][2][6] = {};
+
+    id<MTLComputePipelineState> k_pipeline(WeightDType dtype, bool fused, Kernel variant) {
+        unsigned index = dtype == WeightDType::Q4_G32 ? 2 : (dtype == WeightDType::Q6_K ? 1 : 0);
+        auto& p = k_pipelines_[index][fused][variant];
+        if (!p) {
+            auto* v = [MTLFunctionConstantValues new];
+            uint32_t format = uint32_t(dtype);
+            if (variant != Paired) [v setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
+            if (variant != Embedding) [v setConstantValue:&fused type:MTLDataTypeBool atIndex:1];
+            p = make_pso(names_[variant], v);
+        }
+        return p;
+    }
+
+    void encode_quantized(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
+                          id<MTLBuffer> scales, WeightDType dtype, id<MTLBuffer> bias, id<MTLBuffer> residual,
+                          id<MTLBuffer> y, uint32_t M, uint32_t N, uint32_t K, bool fused) {
+        auto dispatch = [&](id<MTLComputeCommandEncoder> e, Kernel variant, id<MTLBuffer> input,
+                            id<MTLBuffer> output, uint32_t rows) {
+            uint32_t shape[] = {rows, N, K, (bias ? 1u : 0u) | (residual ? 2u : 0u)};
+            auto skip = residual ? (e == enc ? residual : output) : dummy_buf_;
+            if (variant == G32Vector || variant == G32Tile) {
+                bool vec = variant == G32Vector, single = vec && rows == 1;
+                auto linear = single ? pso_q4_gemv_m1_ : vec ? pso_q4_gemv_batched_ : pso_q4_gemm_;
+                auto gate = vec ? pso_q4_swiglu_gemv_ : pso_q4_swiglu_gemm_;
+                [e setComputePipelineState:(fused ? gate : linear)];
+                [e setBuffer:input offset:0 atIndex:0];
+                [e setBuffer:w offset:0 atIndex:1];
+                [e setBuffer:scales offset:0 atIndex:2];
+                if (!fused) {
+                    [e setBuffer:(bias ?: dummy_buf_) offset:0 atIndex:3];
+                    [e setBuffer:skip offset:0 atIndex:4];
+                }
+                [e setBuffer:output offset:0 atIndex:(fused ? 3 : 5)];
+                unsigned idx = fused ? 4 : 6;
+                if (fused || !single) {
+                    [e setBytes:&rows length:4 atIndex:idx];
+                    ++idx;
+                }
+                [e setBytes:&N length:4 atIndex:idx];
+                [e setBytes:&K length:4 atIndex:(idx + 1)];
+                if (!fused) [e setBytes:&shape[3] length:4 atIndex:(idx + 2)];
+                unsigned bn = single ? 32 : vec ? 8 : 64;
+                [e dispatchThreadgroups:MTLSizeMake((N + bn - 1) / bn, (rows + 15) / 16, 1)
+                    threadsPerThreadgroup:MTLSizeMake(vec ? 256 : 128, 1, 1)];
+                return;
+            }
+            [e setComputePipelineState:k_pipeline(dtype, fused, variant)];
+            [e setBuffer:input offset:0 atIndex:0];
+            [e setBuffer:w offset:0 atIndex:1];
+            [e setBuffer:(bias ?: dummy_buf_) offset:0 atIndex:2];
+            [e setBuffer:skip offset:0 atIndex:3];
+            [e setBuffer:output offset:0 atIndex:4];
+            [e setBytes:shape length:sizeof(shape) atIndex:5];
+            [e setBuffer:(scales ?: dummy_buf_) offset:0 atIndex:6];
+            uint32_t bm = variant == Tile16 ? 16 : 64;
+            MTLSize grid = (variant == Vector || variant == Single || variant == Paired)
+                               ? MTLSizeMake((N + 3) / 4, 1, 1)
+                               : MTLSizeMake((N + 63) / 64, (rows + bm - 1) / bm, 1);
+            [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        // Time the actual projection on first use. Cap probe size and cache cardinality
+        // for ragged prompts. Dedicated scratch keeps in-place residuals untouched.
+        uint32_t rows = M <= 8 ? M : (M <= 16 ? 16 : (M <= 32 ? 32 : 64));
+        ShapeKey key{dtype, fused, rows, N, K};
+        if (M == 1 && dtype == WeightDType::Q6_K) {
+            dispatch(enc, Single, x, y, M);
+            return;
+        }
+        auto it = choices_.find(key);
+        if (it == choices_.end()) {
+            @autoreleasepool {
+                auto sx = [device_ newBufferWithLength:size_t(rows) * K * 2
+                                               options:MTLResourceStorageModeShared];
+                auto sy = [device_ newBufferWithLength:size_t(rows) * N * 2
+                                               options:MTLResourceStorageModeShared];
+                if (!sx || !sy) throw std::runtime_error("No Metal autotune scratch");
+                double best = HUGE_VAL;
+                const bool g32 = dtype == WeightDType::Q4_G32;
+                std::vector<Kernel> candidates;
+                if (rows == 1) {
+                    candidates = {Single, g32 ? G32Vector : Paired};
+                } else {
+                    if (rows <= 8) candidates.push_back(g32 ? G32Vector : Vector);
+                    candidates.push_back(g32 ? G32Tile : Tile16);
+                    candidates.push_back(Tile64);
+                }
+                auto winner = candidates.front();
+                for (auto v : candidates) {
+                    auto cmd = [queue_ commandBuffer];
+                    auto probe = [cmd computeCommandEncoder];
+                    for (int i = 0; i < 3; ++i)
+                        dispatch(probe, v, sx, sy, rows);
+                    [probe endEncoding];
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    if (cmd.error) throw std::runtime_error([[cmd.error localizedDescription] UTF8String]);
+                    double elapsed = cmd.GPUEndTime - cmd.GPUStartTime;
+                    if (elapsed < best) {
+                        best = elapsed;
+                        winner = v;
+                    }
+                }
+                it = choices_.emplace(key, winner).first;
+                if (std::getenv("CARBON_TRACE_TUNING"))
+                    std::fprintf(stderr, "[tune] %s %s M=%u N=%u K=%u %s\n", weight_dtype_name(dtype),
+                                 fused ? "swiglu" : "linear", rows, N, K, names_[winner]);
+            }
+        }
+        dispatch(enc, it->second, x, y, M);
+    }
+
+    void encode_linear(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w_data,
+                       id<MTLBuffer> w_scales, WeightDType dtype, id<MTLBuffer> bias, id<MTLBuffer> residual,
+                       id<MTLBuffer> y, uint32_t M, uint32_t N, uint32_t K) {
+        if (is_k_quant(dtype) || dtype == WeightDType::Q4_G32) {
+            encode_quantized(enc,x,w_data,w_scales,dtype,bias,residual,y,M,N,K,false);
+            return;
+        }
         uint32_t flags = (bias != nil ? 1u : 0u) | (residual != nil ? 2u : 0u);
         id<MTLBuffer> b_buf = (bias != nil) ? bias : dummy_buf_;
         id<MTLBuffer> r_buf = (residual != nil) ? residual : dummy_buf_;
 
-        if (dtype == WeightDType::Q4_G32) {
-            if (M == 1) {
-                [enc setComputePipelineState:pso_q4_gemv_m1_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:w_scales offset:0 atIndex:2];
-                [enc setBuffer:b_buf offset:0 atIndex:3];
-                [enc setBuffer:r_buf offset:0 atIndex:4];
-                [enc setBuffer:y offset:0 atIndex:5];
-                [enc setBytes:&N length:sizeof(uint32_t) atIndex:6];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:7];
-                [enc setBytes:&flags length:sizeof(uint32_t) atIndex:8];
-                // 8 simdgroups * 4 sub-warps/simdgroup = 32 rows per threadgroup
-                [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else if (M <= 4) {
-                [enc setComputePipelineState:pso_q4_gemv_batched_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:w_scales offset:0 atIndex:2];
-                [enc setBuffer:b_buf offset:0 atIndex:3];
-                [enc setBuffer:r_buf offset:0 atIndex:4];
-                [enc setBuffer:y offset:0 atIndex:5];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-                [enc setBytes:&N length:sizeof(uint32_t) atIndex:7];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:8];
-                [enc setBytes:&flags length:sizeof(uint32_t) atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:pso_q4_gemm_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:w_scales offset:0 atIndex:2];
-                [enc setBuffer:b_buf offset:0 atIndex:3];
-                [enc setBuffer:r_buf offset:0 atIndex:4];
-                [enc setBuffer:y offset:0 atIndex:5];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:6];
-                [enc setBytes:&N length:sizeof(uint32_t) atIndex:7];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:8];
-                [enc setBytes:&flags length:sizeof(uint32_t) atIndex:9];
-                // BM = 16, BN = 64
-                [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 15) / 16, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
+        if (M <= 7) {
+            [enc setComputePipelineState:pso_fp16_gemv_batched_];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w_data offset:0 atIndex:1];
+            [enc setBuffer:b_buf offset:0 atIndex:2];
+            [enc setBuffer:r_buf offset:0 atIndex:3];
+            [enc setBuffer:y offset:0 atIndex:4];
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
+            [enc setBytes:&N length:sizeof(uint32_t) atIndex:6];
+            [enc setBytes:&K length:sizeof(uint32_t) atIndex:7];
+            [enc setBytes:&flags length:sizeof(uint32_t) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            if (M <= 7) {
-                [enc setComputePipelineState:pso_fp16_gemv_batched_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:b_buf offset:0 atIndex:2];
-                [enc setBuffer:r_buf offset:0 atIndex:3];
-                [enc setBuffer:y offset:0 atIndex:4];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
-                [enc setBytes:&N length:sizeof(uint32_t) atIndex:6];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:7];
-                [enc setBytes:&flags length:sizeof(uint32_t) atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:pso_fp16_gemm_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:b_buf offset:0 atIndex:2];
-                [enc setBuffer:r_buf offset:0 atIndex:3];
-                [enc setBuffer:y offset:0 atIndex:4];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
-                [enc setBytes:&N length:sizeof(uint32_t) atIndex:6];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:7];
-                [enc setBytes:&flags length:sizeof(uint32_t) atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, (M + 31) / 32, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
+            [enc setComputePipelineState:pso_fp16_gemm_];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w_data offset:0 atIndex:1];
+            [enc setBuffer:b_buf offset:0 atIndex:2];
+            [enc setBuffer:r_buf offset:0 atIndex:3];
+            [enc setBuffer:y offset:0 atIndex:4];
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
+            [enc setBytes:&N length:sizeof(uint32_t) atIndex:6];
+            [enc setBytes:&K length:sizeof(uint32_t) atIndex:7];
+            [enc setBytes:&flags length:sizeof(uint32_t) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, (M + 31) / 32, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     }
 
@@ -663,53 +756,30 @@ private:
         uint32_t M,
         uint32_t inter_dim,
         uint32_t K) {
-        if (dtype == WeightDType::Q4_G32) {
-            if (M <= 4) {
-                [enc setComputePipelineState:pso_q4_swiglu_gemv_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:w_scales offset:0 atIndex:2];
-                [enc setBuffer:y offset:0 atIndex:3];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:4];
-                [enc setBytes:&inter_dim length:sizeof(uint32_t) atIndex:5];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:6];
-                uint32_t rows_per_tg = (M == 1) ? 32 : 8;
-                [enc dispatchThreadgroups:MTLSizeMake((inter_dim + rows_per_tg - 1) / rows_per_tg, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:pso_q4_swiglu_gemm_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:w_scales offset:0 atIndex:2];
-                [enc setBuffer:y offset:0 atIndex:3];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:4];
-                [enc setBytes:&inter_dim length:sizeof(uint32_t) atIndex:5];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 63) / 64, (M + 15) / 16, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
+        if (is_k_quant(dtype) || dtype == WeightDType::Q4_G32) {
+            encode_quantized(enc,x,w_data,w_scales,dtype,nil,nil,y,M,inter_dim,K,true);
+            return;
+        }
+        if (M <= 7) {
+            [enc setComputePipelineState:pso_fp16_swiglu_gemv_];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w_data offset:0 atIndex:1];
+            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:3];
+            [enc setBytes:&inter_dim length:sizeof(uint32_t) atIndex:4];
+            [enc setBytes:&K length:sizeof(uint32_t) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 7) / 8, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            if (M <= 7) {
-                [enc setComputePipelineState:pso_fp16_swiglu_gemv_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:y offset:0 atIndex:2];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:3];
-                [enc setBytes:&inter_dim length:sizeof(uint32_t) atIndex:4];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 7) / 8, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else {
-                [enc setComputePipelineState:pso_fp16_swiglu_gemm_];
-                [enc setBuffer:x offset:0 atIndex:0];
-                [enc setBuffer:w_data offset:0 atIndex:1];
-                [enc setBuffer:y offset:0 atIndex:2];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:3];
-                [enc setBytes:&inter_dim length:sizeof(uint32_t) atIndex:4];
-                [enc setBytes:&K length:sizeof(uint32_t) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 31) / 32, (M + 31) / 32, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
+            [enc setComputePipelineState:pso_fp16_swiglu_gemm_];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w_data offset:0 atIndex:1];
+            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBytes:&M length:sizeof(uint32_t) atIndex:3];
+            [enc setBytes:&inter_dim length:sizeof(uint32_t) atIndex:4];
+            [enc setBytes:&K length:sizeof(uint32_t) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((inter_dim + 31) / 32, (M + 31) / 32, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     }
 };

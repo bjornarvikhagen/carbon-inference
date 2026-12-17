@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <random>
 #include <vector>
 
 #include "backend.h"
@@ -221,6 +222,53 @@ void test_gguf_roundtrip_and_continuous_batching() {
     std::printf("[PASS] GGUF v3 Round-Trip, Chunked Prefill, Prefix Cache & Continuous Batching Equivalence\n");
 }
 
+// Fill whole GGML blocks, including the high scale bits and signed Q6_K scales.
+// Tiny uses dimensions divisible by 256 and a tied LM head.
+void make_mixed_model(carbon::ModelWeights& w, carbon::Tokenizer& tok) {
+    using carbon::WeightDType;
+    std::mt19937 rng(897);
+    auto fill = [&](carbon::QuantMatrix& m, WeightDType type) {
+        m.dtype = type;
+        m.scales.reset();
+        m.data.allocate(m.memory_bytes());
+        bool q4 = type == WeightDType::Q4_K;
+        unsigned stride = q4 ? 144 : 210;
+        for (size_t i = 0; i < m.memory_bytes(); i += stride) {
+            auto b = m.data.ptr + i;
+            for (unsigned j = 0; j < stride; ++j) b[j] = rng() & 255;
+            const uint16_t d = carbon::fp32_to_fp16(q4 ? 0.000075f : 0.000016f);
+            std::memcpy(b + (q4 ? 0 : 208), &d, sizeof(d));
+            if (q4) {
+                const uint16_t minimum = carbon::fp32_to_fp16(0.00056f);
+                std::memcpy(b + 2, &minimum, sizeof(minimum));
+            }
+        }
+    };
+    fill(w.tok_embeddings, WeightDType::Q6_K);
+    for (auto& l : w.layers) {
+        fill(l.w_qkv, WeightDType::Q4_K);
+        fill(l.w_gate_up, WeightDType::Q4_K);
+        fill(l.w_down, WeightDType::Q6_K);
+    }
+    auto path = "/tmp/carbon_mixed_" + std::to_string(getpid()) + ".gguf";
+    carbon::ModelLoader::save_gguf(path, w, tok);
+    carbon::ModelWeights copy;
+    carbon::Tokenizer loaded_tok;
+    carbon::ModelLoader::load(path, copy, loaded_tok, {});
+    ::unlink(path.c_str());
+    auto check = [](const carbon::QuantMatrix& a, const carbon::QuantMatrix& b) {
+        ASSERT_TRUE(a.dtype == b.dtype && a.memory_bytes() == b.memory_bytes(), "Wrong K type or stride");
+        ASSERT_TRUE(!std::memcmp(a.data.ptr, b.data.ptr, a.memory_bytes()), "K block changed on round trip");
+    };
+    check(w.tok_embeddings, copy.tok_embeddings);
+    for (size_t i=0; i<w.layers.size(); ++i) {
+        check(w.layers[i].w_qkv, copy.layers[i].w_qkv);
+        check(w.layers[i].w_gate_up, copy.layers[i].w_gate_up);
+        check(w.layers[i].w_down, copy.layers[i].w_down);
+    }
+    w = std::move(copy);
+}
+
 void test_metal_vs_neon_parity_if_available() {
     auto metal = carbon::create_metal_backend();
     if (!metal) {
@@ -232,10 +280,12 @@ void test_metal_vs_neon_parity_if_available() {
                 metal->info().device_name.c_str());
 
     // Test both Q4_G32 and FP16, including Qwen2.5 QKV bias + Qwen3 QK-Norm + M=1, M=4, M=37, and Split-K (kv_len=160)!
-    for (carbon::WeightDType dt : {carbon::WeightDType::Q4_G32, carbon::WeightDType::FP16}) {
+    for (carbon::WeightDType dt : {carbon::WeightDType::Q4_G32, carbon::WeightDType::FP16, carbon::WeightDType::AUTO}) {
         carbon::ModelWeights w;
         carbon::Tokenizer tok;
-        carbon::ModelLoader::build_synthetic_model("tiny", w, tok, dt, 777);
+        carbon::ModelLoader::build_synthetic_model("tiny", w, tok,
+            dt == carbon::WeightDType::AUTO ? carbon::WeightDType::FP16 : dt, 777);
+        if (dt == carbon::WeightDType::AUTO) make_mixed_model(w, tok);
 
         // Enable both Qwen2.5 QKV bias and Qwen3 QK-Norm to exercise every fused shader branch!
         w.config.has_qkv_bias = true;
@@ -350,7 +400,7 @@ void test_metal_vs_neon_parity_if_available() {
         }
 
         std::printf("[PASS] Metal 3 GPU vs ARM NEON Parity (%s): prefill_max_diff=%.5f, splitk_decode_max_diff=%.5f\n",
-                    dt == carbon::WeightDType::Q4_G32 ? "Q4_G32" : "FP16",
+                    dt == carbon::WeightDType::AUTO ? "Q4_K/Q6_K/FP16" : carbon::weight_dtype_name(dt),
                     max_diff_prefill, max_diff_decode);
     }
 }
@@ -412,6 +462,7 @@ void test_http_and_sse_server() {
                 "POST /v1/chat/completions SSE streaming failed");
 
     auto metrics = raw_http_request(port, "GET", "/metrics");
+    ASSERT_TRUE(metrics.find("\"peak_rss_mib\":") != std::string::npos, "Missing peak RSS");
     ASSERT_TRUE(metrics.find("\"completed_requests\":2") != std::string::npos, "GET /metrics inaccurate");
 
     server.stop();

@@ -17,8 +17,8 @@
 namespace {
 
 // Minimal fast HTTP POST client for end-to-end localhost HTTP/SSE throughput benchmarking
-bool http_post_sse_count_events(uint16_t port, const std::string& json_payload, uint32_t& out_chunks) {
-    out_chunks = 0;
+bool http_post_sse_token_count(uint16_t port, const std::string& json_payload, uint32_t& out_tokens) {
+    out_tokens = 0;
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
     int one = 1;
@@ -59,14 +59,11 @@ bool http_post_sse_count_events(uint16_t port, const std::string& json_payload, 
     }
     ::close(fd);
 
-    size_t pos = 0;
-    while ((pos = resp.find("data: {", pos)) != std::string::npos) {
-        ++out_chunks;
-        pos += 7;
-    }
-    // Final usage chunk is also a `data: {` event, so subtract 1 for token count if >=1
-    if (out_chunks > 0) --out_chunks;
-    return resp.find("data: [DONE]") != std::string::npos;
+    const std::string key = "\"completion_tokens\":";
+    auto pos = resp.rfind(key);
+    if (pos == std::string::npos || resp.find("data: [DONE]", pos) == std::string::npos) return false;
+    out_tokens = static_cast<uint32_t>(std::stoul(resp.substr(pos + key.size())));
+    return true;
 }
 
 }  // namespace
@@ -75,7 +72,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string preset = "0.5b";
     std::string backend_choice = "auto";
-    carbon::WeightDType dtype = carbon::WeightDType::Q4_G32;
+    carbon::WeightDType dtype = carbon::WeightDType::AUTO;
     uint32_t prompt_len = 128;
     uint32_t gen_len = 128;
     bool bench_http = true;
@@ -93,12 +90,19 @@ int main(int argc, char** argv) {
         else if (arg == "--backend") backend_choice = next();
         else if (arg == "--dtype") {
             std::string d = next();
-            dtype = (d == "fp16" || d == "f16") ? carbon::WeightDType::FP16 : carbon::WeightDType::Q4_G32;
+            if (d == "auto") dtype = carbon::WeightDType::AUTO;
+            else if (d == "fp16" || d == "f16") dtype = carbon::WeightDType::FP16;
+            else if (d == "q4") dtype = carbon::WeightDType::Q4_G32;
+            else { std::fprintf(stderr, "Invalid dtype, use auto, q4 or fp16\n"); return 1; }
         } else if (arg == "--prompt-len") prompt_len = static_cast<uint32_t>(std::stoul(next()));
         else if (arg == "--gen-len") gen_len = static_cast<uint32_t>(std::stoul(next()));
         else if (arg == "--no-http") bench_http = false;
     }
 
+    if (!prompt_len || gen_len < 2) {
+        std::fprintf(stderr, "Use a nonempty prompt and at least two generation tokens\n");
+        return 1;
+    }
     carbon::ModelWeights weights;
     carbon::Tokenizer tokenizer;
     if (!model_path.empty()) {
@@ -106,6 +110,7 @@ int main(int argc, char** argv) {
         opts.target_dtype = dtype;
         carbon::ModelLoader::load(model_path, weights, tokenizer, opts);
     } else {
+        if (dtype == carbon::WeightDType::AUTO) dtype = carbon::WeightDType::Q4_G32;
         carbon::ModelLoader::build_synthetic_model(preset, weights, tokenizer, dtype);
     }
 
@@ -146,7 +151,7 @@ int main(int argc, char** argv) {
                 engine.model_config().vocab_size);
     std::printf(" Weight Size    : %.2f MB (%s)\n",
                 static_cast<double>(weight_bytes) / (1024.0 * 1024.0),
-                dtype == carbon::WeightDType::Q4_G32 ? "Q4_G32" : "FP16");
+                carbon::weight_dtype_name(dtype));
     std::printf(" Compute Device : %s (%s)\n", binfo.device_name.c_str(), binfo.name.c_str());
     std::printf("================================================================================\n\n");
 
@@ -207,9 +212,9 @@ int main(int argc, char** argv) {
     // 3. Single-Stream & Continuous Batching Concurrency Scaling (Concurrency = 1, 2, 4, 8, 16, 32)
     std::printf("[3] Continuous Batching Decode Throughput Scaling (prompt=%u, gen=%u tokens/req):\n",
                 prompt_len, gen_len);
-    std::printf("    %-11s | %-16s | %-16s | %-15s | %-16s\n",
-                "Concurrency", "Pure Decode t/s", "End-to-End t/s", "Per-Stream t/s", "Decode BW Equiv.");
-    std::printf("    ------------+------------------+------------------+-----------------+-----------------\n");
+    std::printf("    %-11s | %-16s | %-16s | %-15s\n",
+                "Concurrency", "Est. decode t/s", "End-to-End t/s", "Est. per stream");
+    std::printf("    ------------+------------------+------------------+-----------------\n");
 
     const std::vector<int> concurrencies = {1, 2, 4, 8, 16, 32};
     for (int conc : concurrencies) {
@@ -219,7 +224,7 @@ int main(int argc, char** argv) {
         const double t0 = carbon::now_ms();
         for (int c = 0; c < conc; ++c) {
             std::vector<int32_t> p(prompt_len);
-            p[0] = 300 + conc * 50 + c;
+            p[0] = 300 + conc * 10 + c;
             for (uint32_t i = 1; i < prompt_len; ++i) p[i] = static_cast<int32_t>(10 + ((i + c) % 400));
 
             carbon::SamplingParams sp;
@@ -240,7 +245,7 @@ int main(int argc, char** argv) {
             max_ttft_ms = std::max(max_ttft_ms, r.ttft_ms);
         }
         const double elapsed_ms = carbon::now_ms() - t0;
-        // Pure decode phase excludes initial prefill TTFT (and 1st prefill token per stream)
+        // TTFT may overlap decode in the scheduler. Use carbon-eval for isolated decode.
         const double decode_ms = std::max(1.0, elapsed_ms - max_ttft_ms);
         const uint64_t decode_only_tokens = (total_gen > static_cast<uint64_t>(conc))
                                                 ? (total_gen - static_cast<uint64_t>(conc))
@@ -248,10 +253,10 @@ int main(int argc, char** argv) {
         const double pure_decode_tok_s = static_cast<double>(decode_only_tokens) * 1000.0 / decode_ms;
         const double e2e_tok_s = static_cast<double>(total_gen) * 1000.0 / elapsed_ms;
         const double per_stream_decode_s = pure_decode_tok_s / static_cast<double>(conc);
-        const double decode_bw_gbs = (pure_decode_tok_s * static_cast<double>(weight_bytes)) / 1e9;
 
-        std::printf("    C = %-7d | %12.1f t/s | %12.1f t/s | %11.1f t/s | %10.1f GB/s\n",
-                    conc, pure_decode_tok_s, e2e_tok_s, per_stream_decode_s, decode_bw_gbs);
+
+        std::printf("    C = %-7d | %12.1f t/s | %12.1f t/s | %11.1f t/s\n",
+                    conc, pure_decode_tok_s, e2e_tok_s, per_stream_decode_s);
     }
 
     // 4. End-to-End OpenAI HTTP/1.1 + SSE Streaming Server Load Test
@@ -276,7 +281,8 @@ int main(int argc, char** argv) {
                     ",\"temperature\":0.0,\"ignore_eos\":true,\"stream\":true}";
                 hfuts.push_back(std::async(std::launch::async, [port, payload]() -> uint32_t {
                     uint32_t cnt = 0;
-                    http_post_sse_count_events(port, payload, cnt);
+                    if (!http_post_sse_token_count(port, payload, cnt) || cnt != http_gen)
+                        throw std::runtime_error("Incomplete streamed completion");
                     return cnt;
                 }));
             }
@@ -286,7 +292,7 @@ int main(int argc, char** argv) {
             const double helapsed = carbon::now_ms() - ht0;
             server.stop();
 
-            std::printf("\n[4] End-to-End HTTP/1.1 SSE Streaming (%d concurrent TCP clients): %.1f tok/s (%llu SSE chunks in %.1f ms)\n",
+            std::printf("\n[4] End-to-End HTTP/1.1 SSE Streaming (%d concurrent TCP clients): %.1f tok/s (%llu completion tokens in %.1f ms)\n",
                         http_conc,
                         static_cast<double>(streamed_tokens) * 1000.0 / helapsed,
                         static_cast<unsigned long long>(streamed_tokens),
