@@ -1,0 +1,7 @@
+On a cold morning in January, the first train left the station before sunrise. The driver could see the lights of the houses across the river, but the hills beyond them were hidden by fog. At the next stop a passenger asked whether the train would reach the coast in time for the ferry. The conductor checked his watch and said, "If we leave in five minutes, we should be there by noon."
+
+A small library keeps a record of every book that readers borrow. On Monday, three readers borrowed two books each. On Tuesday, four more books went out and one was returned. How many more books were on loan at the end of Tuesday than at the beginning of Monday? The answer is nine.
+
+When water freezes, it expands. This is why ice floats on the surface of a lake and why a sealed bottle of water can break if it is left in a freezer. The layer of ice also slows the transfer of heat from the water below to the cold air above.
+
+To find a fault in a program, start with the smallest input that reproduces the problem. Write down the expected result, run the program, and compare the actual output with your prediction. Once you have fixed the error, keep the example as a regression test.

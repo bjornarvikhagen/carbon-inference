@@ -6,8 +6,8 @@ A zero-dependency, low-level C++20 / Objective-C++20 / Metal 3 LLM inference ser
 
 1. **Custom Metal 3 GPU Kernels (`kernels/kernels.metal`)**
    - **SRAM-Cached 8-Lane Sub-Warp Q4 GEMV (`q4_gemv_m1`)**: Caches input activations and pre-summed group zero-point offsets (`8 * sum(x)`) in fast on-chip threadgroup SRAM (`4.25 KB` tiles for peak GPU core occupancy) with 64-byte coalesced `uint2` weight reads.
-   - **Batched Multi-Token GEMV (`q4_gemv_batched`, `M = 2..4`)**: Reads quantized weights from DRAM once and projects multiple concurrent decode streams simultaneously in registers.
-   - **Hardware Tensor-Core GEMM (`q4_gemm_simdgroup`, `M >= 5`)**: Uses Apple Silicon `simdgroup_matrix<half, 8, 8>` hardware MMA (`BM=16, BN=64, BK=32`) with bank-conflict-free `half4` shared-memory dequantization and zero-cost `transpose=true` matrix loads.
+   - **Batched Multi-Token GEMV (`q4_gemv_batched`, `M = 2..8`)**: Reads quantized weights from DRAM once and projects multiple concurrent decode streams simultaneously in registers.
+   - **Hardware Tensor-Core GEMM (`q4_gemm_simdgroup`, `BM=16`)**: Uses Apple Silicon `simdgroup_matrix<half, 8, 8>` hardware MMA (`BM=16, BN=64, BK=32`) with bank-conflict-free `half4` shared-memory dequantization and zero-cost `transpose=true` matrix loads.
    - **Aggressive Kernel Fusions**:
      - Fused `[Wq; Wk; Wv]` single-launch QKV projection (with optional Qwen 2.5 bias).
      - Fused Qwen 3 per-head QK-RMSNorm + RoPE (NeoX & Interleaved + Llama-3 smooth scaling) + direct Paged KV Cache scatter (`fused_rope_and_paged_kv_write`).
@@ -21,34 +21,43 @@ A zero-dependency, low-level C++20 / Objective-C++20 / Metal 3 LLM inference ser
 2. **Single-Encoder Zero-Copy Metal Runtime (`src/metal_backend.mm`)**
    - Wraps 16 KB page-aligned weight buffers directly into GPU address space via `newBufferWithBytesNoCopy:` (`MTLResourceStorageModeShared`, zero weight duplication).
    - Encodes all Transformer layers, final norm, LM head, and greedy argmax into **one `MTLCommandBuffer` and one `MTLComputeCommandEncoder`** per step.
-   - Includes a multi-threaded ARM64 NEON reference/fallback backend (`src/neon_backend.cpp`) verified within `< 0.002` max logit difference against Metal 3.
+   - Includes a multi-threaded ARM64 NEON reference/fallback backend (`src/neon_backend.cpp`) with Metal parity tests for Q4_G32, mixed Q4_K/Q6_K and FP16.
 
 3. **Paged KV Cache + Cumulative Block Prefix Cache (`src/kv_cache.cpp`)**
-   - Manages 16-token physical KV blocks with cumulative 64-bit block hashing, exact token verification, reference counting, and automatic LRU eviction—delivering **9x–13x faster TTFT** on shared system prompts and multi-turn conversations.
+   - Manages 16-token physical KV blocks with cumulative 64-bit block hashing, exact token verification, reference counting, and automatic LRU eviction for repeated prompt prefixes.
 
 4. **Iteration-Level Continuous Batching + Chunked Prefill (`src/engine.cpp`)**
    - Combines active decode tokens and chunked prompt prefills into a single flat ragged batch every step with zero padding tokens.
 
 5. **Native GGUF v2/v3 & HuggingFace Safetensors Loader (`src/loader.cpp`)**
-   - `mmap`-loads `.gguf` files (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `F32`) and HuggingFace Safetensors directories (`config.json`, `tokenizer.json`, single or sharded `*.safetensors`) with parallel on-the-fly `Q4_G32` quantization.
+   - `mmap`-loads `.gguf` files (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `F32`) and HuggingFace Safetensors directories (`config.json`, `tokenizer.json`, single or sharded `*.safetensors`) with optional parallel `Q4_G32` quantization.
 
 6. **Decoupled OpenAI-Compatible HTTP/1.1 + SSE Server (`src/server.cpp`)**
-   - GPU scheduler pushes token events into lock-minimal per-client queues in `< 150 ns` without touching TCP socket I/O; worker threads stream SSE chunks with `TCP_NODELAY` and cancel GPU KV allocations immediately on client disconnect.
+   - GPU scheduler pushes token events into lock-minimal per-client queues without touching TCP socket I/O; worker threads stream SSE chunks with `TCP_NODELAY` and cancel GPU KV allocations immediately on client disconnect.
 
 ---
 
-## Measured Apple M3 Pro (Metal 3, `Q4_G32`) Throughput
+## Real-model measurements
 
-| Metric | 0.5B Architecture (24L, 896H) | 1.5B Architecture (28L, 1536H) |
-| :--- | ---: | ---: |
-| **Single-Stream Decode (`C = 1`)** | **250.6 tok/s** | **107.9 tok/s** (82.5 GB/s) |
-| **Batched Decode (`C = 4`)** | **485.9 tok/s** | **199.2 tok/s** |
-| **Batched Decode (`C = 8`)** | **721.2 tok/s** | **302.8 tok/s** |
-| **Batched Decode (`C = 16`)** | **1,326.5 tok/s** | **575.1 tok/s** |
-| **Batched Decode (`C = 32`)** | **1,960.6 tok/s** | **813.1 tok/s** |
-| **Live HTTP/1.1 SSE (`8` TCP clients)** | **757.7 tok/s** | **302.9 tok/s** |
-| **Prompt Prefill (`512` tokens)** | **3,215.7 tok/s** | **978.3 tok/s** |
-| **Prefix Cache Hit (`512/520` cached)** | **9.6x faster TTFT** (17.3 ms) | **12.6x faster TTFT** (43.0 ms) |
+[Qwen2.5-1.5B-Instruct on M3 Pro](BENCHMARKS.md) covers fixed-batch generation, prompt processing, long context, process memory, perplexity and serving. Earlier synthetic preset measurements used a smaller vocabulary. The current Qwen presets use 151,936 entries.
+
+### Choosing weight precision
+
+- `--dtype auto` is the real-model default. It preserves GGUF Q4_K and Q6_K blocks and repacks Q4_0 without changing its values. It expands projections that combine different formats, Q8_0, and floating-point inputs to FP16. The synthetic presets default to Q4_G32.
+- `--dtype q4` converts weights to symmetric Q4_G32. For this mode, start from a floating-point model when possible. Requantizing Q4_K_M changes both asymmetric scales and higher-precision tensors.
+- `--dtype fp16` expands all matrices to FP16. This uses more memory and cannot recover information discarded by a quantized checkpoint.
+
+The Metal backend times eligible kernels on first use with separate scratch buffers. It caches the fastest candidate by precision, operation, matrix dimensions and batch-size bucket for the lifetime of the backend. Set `CARBON_TRACE_TUNING=1` to print the choices. First-use latency includes pipeline specialization and timing. The fixed-batch benchmark warms these paths before measuring them.
+
+```bash
+model=models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+build/carbon-eval "$model" speed auto 3
+build/carbon-eval "$model" context auto 1
+build/carbon-eval "$model" tests/sample.txt auto
+build/carbon-bench --backend metal --model "$model" --prompt-len 64 --gen-len 64
+```
+
+The context test reserves 64 positions for decoding and skips depths beyond the model limit. The text test prints input token IDs, teacher-forced predictions, perplexity and a greedy chat answer. The server exposes current and peak process RSS in MiB at `/metrics`. The Metal KV allocation is reported separately by `carbon-eval`.
 
 ---
 

@@ -22,7 +22,7 @@ BINARIES := \
 
 .PHONY: all clean test bench
 
-all: $(BINARIES)
+all: $(BINARIES) $(BUILD_DIR)/carbon-eval
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -62,3 +62,6 @@ bench: $(BUILD_DIR)/carbon-bench
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+$(BUILD_DIR)/carbon-eval: $(CORE_OBJS) $(BUILD_DIR)/main_eval.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
