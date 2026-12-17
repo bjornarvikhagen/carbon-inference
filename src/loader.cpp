@@ -138,13 +138,19 @@ void dequantize_ggml_row_to_fp32(const uint8_t* src, GGMLType type, uint32_t col
             break;
         }
         case GGML_TYPE_F16: {
-            const uint16_t* h = reinterpret_cast<const uint16_t*>(src);
-            for (uint32_t i = 0; i < cols; ++i) dst[i] = fp16_to_fp32(h[i]);
+            for (uint32_t i = 0; i < cols; ++i) {
+                uint16_t h;
+                std::memcpy(&h, src+2*i, sizeof(h));
+                dst[i] = fp16_to_fp32(h);
+            }
             break;
         }
         case GGML_TYPE_BF16: {
-            const uint16_t* b = reinterpret_cast<const uint16_t*>(src);
-            for (uint32_t i = 0; i < cols; ++i) dst[i] = bf16_to_fp32(b[i]);
+            for (uint32_t i = 0; i < cols; ++i) {
+                uint16_t b;
+                std::memcpy(&b, src+2*i, sizeof(b));
+                dst[i] = bf16_to_fp32(b);
+            }
             break;
         }
         case GGML_TYPE_Q4_0: {
@@ -242,7 +248,11 @@ void allocate_quant_matrix(QuantMatrix& m, uint32_t rows, uint32_t cols, WeightD
     m.rows = rows;
     m.cols = cols;
     m.dtype = dtype;
-    if (is_k_quant(dtype)) {
+    if (dtype == WeightDType::Q4_A64) {
+        if (rows % 8 || cols % 64) throw std::runtime_error("Affine Q4 needs complete 8x64 tiles");
+        m.data.allocate(size_t(rows) * cols / 2);
+        m.scales.allocate(size_t(rows) * cols / 64 * 4);
+    } else if (is_k_quant(dtype)) {
         if (cols % 256) throw std::runtime_error("K quant requires complete blocks of 256");
         m.data.allocate(m.memory_bytes());
         m.scales.reset();
@@ -427,7 +437,16 @@ private:
 
 }  // namespace
 
-void unpack_k_row(const QuantMatrix& w, uint32_t row, float* dst) {
+void unpack_weight_row(const QuantMatrix& w, uint32_t row, float* dst) {
+    if (w.dtype == WeightDType::Q4_A64 && row < w.rows) {
+        for (uint32_t k = 0; k < w.cols; ++k) {
+            auto affine = w.scales.as<uint16_t>() + 2 * affine_scale_index(row,k,w.cols);
+            uint32_t packed = w.data.as<uint32_t>()[affine_word_index(row,k,w.cols)];
+            float q = (packed >> (4 * ((k / 8) % 8))) & 15;
+            dst[k] = q * fp16_to_fp32(affine[0]) + fp16_to_fp32(affine[1]);
+        }
+        return;
+    }
     if (!is_k_quant(w.dtype) || row >= w.rows) throw std::runtime_error("Invalid K block row");
     auto type = static_cast<GGMLType>(w.dtype);
     dequantize_ggml_row_to_fp32(w.data.ptr + row * ggml_row_bytes(type, w.cols), type, w.cols, dst);
@@ -727,6 +746,8 @@ void ModelLoader::load_safetensors_dir(
     cfg.num_layers = static_cast<uint32_t>(jcfg["num_hidden_layers"].as_int(22));
     cfg.num_q_heads = static_cast<uint32_t>(jcfg["num_attention_heads"].as_int(32));
     cfg.num_kv_heads = static_cast<uint32_t>(jcfg["num_key_value_heads"].as_int(cfg.num_q_heads));
+    if (!cfg.num_q_heads || !cfg.num_kv_heads || cfg.num_q_heads % cfg.num_kv_heads)
+        throw std::runtime_error("Invalid Safetensors attention head counts");
     cfg.head_dim = static_cast<uint32_t>(jcfg["head_dim"].as_int(cfg.hidden_dim / cfg.num_q_heads));
     cfg.max_seq_len = static_cast<uint32_t>(jcfg["max_position_embeddings"].as_int(8192));
     if (opts.max_seq_len_override > 0) cfg.max_seq_len = opts.max_seq_len_override;
@@ -749,6 +770,12 @@ void ModelLoader::load_safetensors_dir(
         out_tokenizer.init_synthetic(cfg.vocab_size);
     }
 
+    const auto& quant = jcfg["quantization"];
+    const bool affine = quant.is_object();
+    if (affine && (quant["bits"].as_int() != 4 || quant["group_size"].as_int() != 64 ||
+                   quant["mode"].as_string("affine") != "affine" || opts.target_dtype != WeightDType::AUTO))
+        throw std::runtime_error("Quantized Safetensors require affine 4-bit group 64 and --dtype auto");
+
     // Discover single or sharded .safetensors files
     std::vector<std::string> shard_files;
     std::ifstream idx_ifs(base + "/model.safetensors.index.json");
@@ -768,7 +795,8 @@ void ModelLoader::load_safetensors_dir(
     }
 
     struct SafeTensorRef {
-        size_t shard_idx = 0;
+        size_t bytes = 0;
+        bool packed = false;
         const uint8_t* ptr = nullptr;
         GGMLType dtype = GGML_TYPE_F16;
         std::vector<uint64_t> shape;
@@ -793,9 +821,9 @@ void ModelLoader::load_safetensors_dir(
         for (const auto& [k, v] : jhdr.obj_val) {
             if (k == "__metadata__" || !v.is_object()) continue;
             SafeTensorRef ref;
-            ref.shard_idx = s;
             std::string dt = v["dtype"].as_string();
-            if (dt == "BF16") ref.dtype = GGML_TYPE_BF16;
+            if (dt == "U32" && affine) ref.packed = true;
+            else if (dt == "BF16") ref.dtype = GGML_TYPE_BF16;
             else if (dt == "F16") ref.dtype = GGML_TYPE_F16;
             else if (dt == "F32") ref.dtype = GGML_TYPE_F32;
             else continue;
@@ -804,6 +832,7 @@ void ModelLoader::load_safetensors_dir(
             uint64_t off1 = static_cast<uint64_t>(v["data_offsets"][1].as_int(0));
             if (off1 < off0 || off1 > mf.size - 8 - hdr_len)
                 throw std::runtime_error("Safetensors extent out of range: " + k);
+            ref.bytes = off1 - off0;
             ref.ptr = data_start + off0;
             for (size_t d = 0; d < v["shape"].size(); ++d) {
                 ref.shape.push_back(static_cast<uint64_t>(v["shape"][d].as_int(1)));
@@ -820,73 +849,104 @@ void ModelLoader::load_safetensors_dir(
     out_weights.rope_inv_freq.allocate(inv_freq_vec.size() * sizeof(float));
     std::memcpy(out_weights.rope_inv_freq.ptr, inv_freq_vec.data(), inv_freq_vec.size() * sizeof(float));
 
-    auto load_1d = [&](const std::string& name, AlignedBuffer& dst, uint32_t len) {
+    auto dense = [&](const std::string& name, uint32_t len, float* dst) {
         const auto& r = st_map.at(name);
-        dst.allocate(static_cast<size_t>(len) * sizeof(float));
-        dequantize_ggml_row_to_fp32(r.ptr, r.dtype, len, dst.as<float>());
+        if (r.packed || r.shape != std::vector<uint64_t>{len} || r.bytes != ggml_row_bytes(r.dtype, len))
+            throw std::runtime_error("Invalid vector: " + name);
+        dequantize_ggml_row_to_fp32(r.ptr, r.dtype, len, dst);
+    };
+    auto load_1d = [&](const std::string& name, AlignedBuffer& dst, uint32_t len) {
+        dst.allocate(size_t(len) * sizeof(float));
+        dense(name, len, dst.as<float>());
     };
 
-    const auto& emb_r = st_map.at("model.embed_tokens.weight");
-    allocate_quant_matrix(out_weights.tok_embeddings, cfg.vocab_size, cfg.hidden_dim, opts.target_dtype);
-    pack_ggml_into_quant_matrix(out_weights.tok_embeddings, 0, emb_r.ptr, emb_r.dtype,
-                                cfg.vocab_size, cfg.hidden_dim, opts.num_threads);
-
+    // Validate every slice before copying. MLX stores eight adjacent low-to-high
+    // nibbles per uint32. Transpose only those nibbles, preserving all group
+    // parameters and integer codes without an intermediate quantization.
+    using Slice = std::pair<std::string, uint32_t>;
+    auto matrix = [&](QuantMatrix& dst, uint32_t cols, std::initializer_list<Slice> slices) {
+        bool packed = st_map.at(slices.begin()->first + ".weight").packed;
+        uint32_t rows = 0;
+        for (const auto& [name, count] : slices) {
+            const auto& w = st_map.at(name + ".weight");
+            auto stride = packed ? size_t(cols) / 2 : ggml_row_bytes(w.dtype, cols);
+            if (!count || !cols || count > UINT32_MAX - rows || packed != w.packed ||
+                w.shape != std::vector<uint64_t>{count, packed ? cols / 8 : cols} ||
+                w.bytes != count * stride || (packed && (count % 8 || cols % 64)))
+                throw std::runtime_error("Invalid projection: " + name);
+            rows += count;
+        }
+        allocate_quant_matrix(dst, rows, cols, packed ? WeightDType::Q4_A64 : opts.target_dtype);
+        uint32_t offset = 0;
+        for (const auto& [name, count] : slices) {
+            const auto& w = st_map.at(name + ".weight");
+            if (!packed) {
+                pack_ggml_into_quant_matrix(dst, offset, w.ptr, w.dtype, count, cols, opts.num_threads);
+            } else {
+                auto params = [&](const char* suffix) {
+                    const auto& r = st_map.at(name + suffix);
+                    if (r.packed || r.dtype != GGML_TYPE_F16 ||
+                        r.shape != std::vector<uint64_t>{count, cols / 64} ||
+                        r.bytes != size_t(count) * cols / 32)
+                        throw std::runtime_error("Expected FP16 group parameters for " + name + suffix);
+                    return r.ptr;
+                };
+                const auto* scales = params(".scales");
+                const auto* biases = params(".biases");
+                parallel_rows(count / 8, opts.num_threads, [&](uint32_t tile) {
+                    for (uint32_t k = 0; k < cols; k += 64) {
+                        for (uint32_t r = tile * 8; r < tile * 8 + 8; ++r) {
+                            size_t g = size_t(r) * (cols / 64) + k / 64;
+                            auto* dm = dst.scales.as<uint16_t>() + 2 * affine_scale_index(offset + r, k, cols);
+                            // The Safetensors JSON header need not be word-aligned.
+                            std::memcpy(dm, scales + 2 * g, 2);
+                            std::memcpy(dm + 1, biases + 2 * g, 2);
+                            uint32_t src[8];
+                            std::memcpy(src, w.ptr + 32 * g, 32);
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                uint32_t word = 0;
+                                for (uint32_t j = 0; j < 8; ++j)
+                                    word |= ((src[j] >> (i * 4)) & 15u) << (j * 4);
+                                dst.data.as<uint32_t>()[affine_word_index(offset + r, k + i, cols)] = word;
+                            }
+                        }
+                    }
+                });
+            }
+            offset += count;
+        }
+    };
+    matrix(out_weights.tok_embeddings, cfg.hidden_dim, {{"model.embed_tokens", cfg.vocab_size}});
     load_1d("model.norm.weight", out_weights.final_norm, cfg.hidden_dim);
-
-    if (cfg.tie_word_embeddings) {
-        out_weights.lm_head_tied = true;
-    } else {
-        out_weights.lm_head_tied = false;
-        const auto& lm_r = st_map.at("lm_head.weight");
-        allocate_quant_matrix(out_weights.lm_head, cfg.vocab_size, cfg.hidden_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(out_weights.lm_head, 0, lm_r.ptr, lm_r.dtype,
-                                    cfg.vocab_size, cfg.hidden_dim, opts.num_threads);
-    }
+    out_weights.lm_head_tied = cfg.tie_word_embeddings;
+    if (!cfg.tie_word_embeddings) matrix(out_weights.lm_head, cfg.hidden_dim, {{"lm_head", cfg.vocab_size}});
 
     out_weights.layers.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         auto& lw = out_weights.layers[l];
-        const std::string lp = "model.layers." + std::to_string(l) + ".";
-
+        const auto lp = "model.layers." + std::to_string(l) + ".";
+        const auto attn = lp + "self_attn.";
+        const auto mlp = lp + "mlp.";
         load_1d(lp + "input_layernorm.weight", lw.attn_norm, cfg.hidden_dim);
         load_1d(lp + "post_attention_layernorm.weight", lw.ffn_norm, cfg.hidden_dim);
-
-        const auto& tq = st_map.at(lp + "self_attn.q_proj.weight");
-        const auto& tk = st_map.at(lp + "self_attn.k_proj.weight");
-        const auto& tv = st_map.at(lp + "self_attn.v_proj.weight");
-        allocate_quant_matrix(lw.w_qkv, cfg.qkv_dim(), cfg.hidden_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_qkv, 0, tq.ptr, tq.dtype, cfg.q_dim(), cfg.hidden_dim, opts.num_threads);
-        pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim(), tk.ptr, tk.dtype, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
-        pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim() + cfg.kv_dim(), tv.ptr, tv.dtype, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
-
+        matrix(
+            lw.w_qkv, cfg.hidden_dim,
+            {{attn + "q_proj", cfg.q_dim()}, {attn + "k_proj", cfg.kv_dim()}, {attn + "v_proj", cfg.kv_dim()}});
         if (cfg.has_qkv_bias) {
-            lw.b_qkv.allocate(static_cast<size_t>(cfg.qkv_dim()) * sizeof(float));
+            lw.b_qkv.allocate(size_t(cfg.qkv_dim()) * sizeof(float));
             float* bp = lw.b_qkv.as<float>();
-            const auto& bq = st_map.at(lp + "self_attn.q_proj.bias");
-            const auto& bk = st_map.at(lp + "self_attn.k_proj.bias");
-            const auto& bv = st_map.at(lp + "self_attn.v_proj.bias");
-            dequantize_ggml_row_to_fp32(bq.ptr, bq.dtype, cfg.q_dim(), bp);
-            dequantize_ggml_row_to_fp32(bk.ptr, bk.dtype, cfg.kv_dim(), bp + cfg.q_dim());
-            dequantize_ggml_row_to_fp32(bv.ptr, bv.dtype, cfg.kv_dim(), bp + cfg.q_dim() + cfg.kv_dim());
+            dense(attn + "q_proj.bias", cfg.q_dim(), bp);
+            dense(attn + "k_proj.bias", cfg.kv_dim(), bp + cfg.q_dim());
+            dense(attn + "v_proj.bias", cfg.kv_dim(), bp + cfg.q_dim() + cfg.kv_dim());
         }
         if (cfg.has_qk_norm) {
-            load_1d(lp + "self_attn.q_norm.weight", lw.q_norm, cfg.head_dim);
-            load_1d(lp + "self_attn.k_norm.weight", lw.k_norm, cfg.head_dim);
+            load_1d(attn+"q_norm.weight", lw.q_norm, cfg.head_dim);
+            load_1d(attn+"k_norm.weight", lw.k_norm, cfg.head_dim);
         }
-
-        const auto& to = st_map.at(lp + "self_attn.o_proj.weight");
-        allocate_quant_matrix(lw.w_o, cfg.hidden_dim, cfg.q_dim(), opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_o, 0, to.ptr, to.dtype, cfg.hidden_dim, cfg.q_dim(), opts.num_threads);
-
-        const auto& tg = st_map.at(lp + "mlp.gate_proj.weight");
-        const auto& tu = st_map.at(lp + "mlp.up_proj.weight");
-        allocate_quant_matrix(lw.w_gate_up, 2 * cfg.intermediate_dim, cfg.hidden_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_gate_up, 0, tg.ptr, tg.dtype, cfg.intermediate_dim, cfg.hidden_dim, opts.num_threads);
-        pack_ggml_into_quant_matrix(lw.w_gate_up, cfg.intermediate_dim, tu.ptr, tu.dtype, cfg.intermediate_dim, cfg.hidden_dim, opts.num_threads);
-
-        const auto& td = st_map.at(lp + "mlp.down_proj.weight");
-        allocate_quant_matrix(lw.w_down, cfg.hidden_dim, cfg.intermediate_dim, opts.target_dtype);
-        pack_ggml_into_quant_matrix(lw.w_down, 0, td.ptr, td.dtype, cfg.hidden_dim, cfg.intermediate_dim, opts.num_threads);
+        matrix(lw.w_o, cfg.q_dim(), {{attn+"o_proj",cfg.hidden_dim}});
+        matrix(lw.w_gate_up, cfg.hidden_dim, {{mlp+"gate_proj",cfg.intermediate_dim},
+                                               {mlp+"up_proj",cfg.intermediate_dim}});
+        matrix(lw.w_down, cfg.intermediate_dim, {{mlp+"down_proj",cfg.hidden_dim}});
     }
 
     if (opts.verbose) {
@@ -1096,6 +1156,8 @@ void ModelLoader::save_gguf(
         t.rows = rows;
         t.cols = m.cols;
         t.n_dims = 2;
+        if (m.dtype == WeightDType::Q4_A64)
+            throw std::runtime_error("GGUF export does not support MLX affine Q4");
         if (is_k_quant(m.dtype)) {
             t.ggml_type = static_cast<GGMLType>(m.dtype);
             const size_t stride = ggml_row_bytes(t.ggml_type, m.cols);

@@ -152,6 +152,7 @@ enum class WeightDType : uint8_t {
     FP32 = 2,
     Q4_A32 = 3,   // Asymmetric 4-bit group-32: w = d * nibble + m, scales = uint32_t packed (half d, half m)
     Q8_G32 = 4,   // Symmetric 8-bit group-32:  w = d * int8_t, scales = uint16_t FP16
+    Q4_A64 = 5,   // Affine, group size 64. See affine_word_index for the tiled layout.
     Q4_K = 12,    // Raw GGML blocks with in-band scales and minima
     Q6_K = 14,
     AUTO = 255,   // Preserve native GGUF tensor precision per tensor
@@ -164,6 +165,7 @@ inline const char* weight_dtype_name(WeightDType dt) {
         case WeightDType::FP32: return "FP32";
         case WeightDType::Q4_A32: return "Q4_A32";
         case WeightDType::Q8_G32: return "Q8_G32";
+        case WeightDType::Q4_A64: return "Q4_A64";
         case WeightDType::Q4_K: return "Q4_K";
         case WeightDType::Q6_K: return "Q6_K";
         case WeightDType::AUTO: return "AUTO";

@@ -137,8 +137,8 @@ struct QuantMatrix {
     // If dtype == FP16: fp16_data holds [rows * cols] uint16_t
     // If dtype == Q4_G32: q4_quants holds [rows * (cols / 2)] uint8_t,
     //                     q4_scales holds [rows * (cols / 32)] uint16_t (FP16)
-    AlignedBuffer data;    // fp16 weights OR q4 packed nibbles
-    AlignedBuffer scales;  // q4 fp16 scales (empty for FP16)
+    AlignedBuffer data;    // Dense, packed nibbles or raw GGML blocks
+    AlignedBuffer scales;  // FP16 scale or interleaved FP16 (scale,bias) for Q4_A64
 
     size_t memory_bytes() const {
         if (rows == 0 || cols == 0) return 0;
@@ -157,7 +157,24 @@ struct QuantMatrix {
     }
 };
 
-void unpack_k_row(const QuantMatrix& w, uint32_t row, float* dst);
+// Each 8x64 tile has 32 pairs of uint32 words. A pair holds two output
+// rows at k, k+8, ... k+56 in increasing nibble order. Adjacent lanes
+// consume adjacent pairs for a transposed 8x8 Metal matrix fragment.
+inline size_t affine_word_index(uint32_t row, uint32_t col, uint32_t width) {
+    size_t tile = size_t(row / 8) * (width / 64) + col / 64;
+    uint32_t lane = ((col & 4) << 2) | ((row & 4) << 1) | ((col & 3) << 1) | ((row & 2) >> 1);
+    return tile * 64 + lane * 2 + (row & 1);
+}
+
+inline size_t affine_scale_index(uint32_t row, uint32_t col, uint32_t width) {
+    return (size_t(row / 8) * (width / 64) + col / 64) * 8 + row % 8;
+}
+
+inline bool uses_unpacked_row(WeightDType dtype) {
+    return is_k_quant(dtype) || dtype == WeightDType::Q4_A64;
+}
+
+void unpack_weight_row(const QuantMatrix& w, uint32_t row, float* dst);
 
 struct LayerWeights {
     AlignedBuffer attn_norm;       // [hidden_dim] float32 (or fp16; float32 for exact norm scale)

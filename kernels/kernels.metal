@@ -1927,3 +1927,261 @@ kernel void k_gemm(K_LINEAR_ARGS) {
 template [[host_name("k_gemm16")]] kernel void k_gemm<16>(K_LINEAR_ARGS);
 template [[host_name("k_gemm64")]] kernel void k_gemm<64>(K_LINEAR_ARGS);
 #undef K_LINEAR_ARGS
+
+// Affine Q4. One SIMD group consumes a contiguous 8x64 tile. Each
+// lane holds the same two columns in all eight 8x8 weight fragments.
+// See affine_word_index in model_config.h for the matching CPU layout.
+inline uint fragment_row(uint lane) { return ((lane >> 1) & 3) | ((lane >> 2) & 4); }
+inline uint fragment_col(uint lane) { return ((lane & 1) << 1) | ((lane >> 1) & 4); }
+
+kernel void affine_embedding(device const int* ids [[buffer(0)]],
+                             device const uint* w [[buffer(1)]],
+                             device const half2* params [[buffer(2)]],
+                             device half* y [[buffer(3)]],
+                             constant uint& K [[buffer(4)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    uint k=gid.x*8;
+    if (k>=K) return;
+    uint row=ids[gid.y];
+    uint tile=(row/8)*(K/64)+k/64;
+    uint lane=((gid.x&4)<<2) | ((row&4)<<1) | ((gid.x&3)<<1) | ((row&2)>>1);
+    uint q=w[tile*64+lane*2+(row&1)];
+    half2 dm=params[tile*8+(row&7)];
+    for (uint j=0; j<8; ++j)
+        y[gid.y*K+(k/64)*64+(gid.x&7)+j*8]=fma(half((q>>(4*j))&15),dm.x,dm.y);
+}
+
+#define AFFINE_ARGS \
+    device const half* x [[buffer(0)]], device const uint2* w [[buffer(1)]], \
+    device const float* bias [[buffer(2)]], device const half* residual [[buffer(3)]], \
+    device half* y [[buffer(4)]], constant KShape& shape [[buffer(5)]], \
+    device const half4* params [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+
+inline float2 affine_dot(uint2 q, half4 dm, thread const float* a, float sum) {
+    float2 dotq(0);
+    #pragma clang loop unroll(full)
+    for (uint i=0; i<8; ++i) dotq += a[i]*float2((q>>(4*i))&15);
+    return dotq*float2(dm.xz)+sum*float2(dm.yw);
+}
+
+constant uint kPartitions [[function_constant(2)]];
+inline float4 reduce_parts(float4 v, uint sg, uint id, uint count, threadgroup float4* shared) {
+    if (kPartitions==1) return v;
+    shared[sg*count+id]=v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg==0) for (uint i=1; i<kPartitions; ++i) v+=shared[i*count+id];
+    return v;
+}
+
+kernel void affine_vector(AFFINE_ARGS) {
+    uint t=kPartitions==1 ? group.x*4+sg : group.x;
+    if (t*8>=shape.N) return;
+    uint r=fragment_row(lane), c=fragment_col(lane);
+    uint stride=shape.K/64, delta=(shape.N/8)*stride;
+    float2 acc(0), up(0);
+    for (uint b=kPartitions==1 ? 0 : sg; b<stride; b+=kPartitions) {
+        uint tile=t*stride+b;
+        float a[8], sum=0;
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<8; ++i) {
+            a[i]=float(x[b*64+r+i*8]);
+            sum+=a[i];
+        }
+        acc+=affine_dot(w[tile*32+lane],params[tile*4+c/2],a,sum);
+        if (kSwiGLU) up+=affine_dot(w[(tile+delta)*32+lane],params[(tile+delta)*4+c/2],a,sum);
+    }
+    for (ushort i=0; i<3; ++i) {
+        ushort mask=i==0 ? 2 : i==1 ? 4 : 16;
+        acc+=simd_shuffle_xor(acc,mask);
+        if (kSwiGLU) up+=simd_shuffle_xor(up,mask);
+    }
+    threadgroup float4 partial[8*4];
+    if (kPartitions>1) {
+        if (r==0) partial[sg*4+c/2]=float4(acc,up);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg!=0) return;
+        for (uint i=1; i<kPartitions; ++i) {
+            float4 v=partial[i*4+c/2];
+            acc+=v.xy;
+            if (kSwiGLU) up+=v.zw;
+        }
+    }
+    if (r==0) {
+        k_store(acc.x,up.x,0,t*8+c,shape,bias,residual,y);
+        k_store(acc.y,up.y,0,t*8+c+1,shape,bias,residual,y);
+    }
+}
+
+inline simdgroup_matrix<half,8,8> affine_fragment(uint2 q, half4 dm, uint i) {
+    simdgroup_matrix<half,8,8> frag;
+    half2 v=fma(half2((q>>(4*i))&15),dm.xz,dm.yw);
+    frag.thread_elements()[0]=v.x;
+    frag.thread_elements()[1]=v.y;
+    return frag;
+}
+
+// Keep activations, weights and partial sums in registers, including
+// the SwiGLU epilogue. No padded reads on the final query tile.
+template<uint R>
+kernel void affine_matmul(AFFINE_ARGS) {
+    uint t=kPartitions==1 ? group.x*4+sg : group.x;
+    if (t*8>=shape.N) return;
+    uint m0=group.y*(R*8), c=fragment_col(lane), r=fragment_row(lane);
+    uint stride=shape.K/64, delta=(shape.N/8)*stride;
+    simdgroup_matrix<float,8,8> acc[R], up[R];
+    for (uint j=0;j<R;++j) {
+        acc[j]=make_filled_simdgroup_matrix<float,8,8>(0);
+        if (kSwiGLU) up[j]=make_filled_simdgroup_matrix<float,8,8>(0);
+    }
+    for (uint b=kPartitions==1 ? 0 : sg;b<stride;b+=kPartitions) {
+        uint tile=t*stride+b;
+        uint2 q=w[tile*32+lane], qu;
+        half4 dm=params[tile*4+c/2], du;
+        if (kSwiGLU) {
+            qu=w[(tile+delta)*32+lane];
+            du=params[(tile+delta)*4+c/2];
+        }
+        #pragma clang loop unroll(full)
+        for (uint i=0;i<8;++i) {
+            auto weight=affine_fragment(q,dm,i);
+            simdgroup_matrix<half,8,8> u;
+            if (kSwiGLU) u=affine_fragment(qu,du,i);
+            for (uint j=0;j<R;++j) {
+                simdgroup_matrix<half,8,8> a;
+                uint m=min(m0+j*8+r,shape.M-1);
+                half2 v=*reinterpret_cast<device const half2*>(x+m*shape.K+b*64+i*8+c);
+                a.thread_elements()[0]=v.x;
+                a.thread_elements()[1]=v.y;
+                simdgroup_multiply_accumulate(acc[j],a,weight,acc[j]);
+                if (kSwiGLU) simdgroup_multiply_accumulate(up[j],a,u,up[j]);
+            }
+        }
+    }
+    threadgroup float4 partial[8*32];
+    if (kPartitions>1) {
+        // Split only the one-fragment (8-row) kernel.
+        float4 v=float4(acc[0].thread_elements()[0],acc[0].thread_elements()[1],0,0);
+        if (kSwiGLU) v.zw=float2(up[0].thread_elements()[0],up[0].thread_elements()[1]);
+        v=reduce_parts(v,sg,lane,32,partial);
+        if (sg!=0) return;
+        acc[0].thread_elements()[0]=v.x;
+        acc[0].thread_elements()[1]=v.y;
+        if (kSwiGLU) {
+            up[0].thread_elements()[0]=v.z;
+            up[0].thread_elements()[1]=v.w;
+        }
+    }
+    for (uint j=0;j<R;++j) {
+        uint m=m0+j*8+r;
+        if (m<shape.M) for (uint i=0;i<2;++i)
+            k_store(acc[j].thread_elements()[i],kSwiGLU ? up[j].thread_elements()[i] : 0,
+                    m,t*8+c+i,shape,bias,residual,y);
+    }
+}
+template [[host_name("affine_8")]] kernel void affine_matmul<1>(AFFINE_ARGS);
+template [[host_name("affine_32")]] kernel void affine_matmul<4>(AFFINE_ARGS);
+template [[host_name("affine_64")]] kernel void affine_matmul<8>(AFFINE_ARGS);
+#undef AFFINE_ARGS
+
+// Head width 128. Retain each query and its online softmax numerator in
+// registers throughout the causal scan. Each group visits one KV page at a time.
+kernel void paged_flash_128(
+    device const half* q [[buffer(0)]],
+    device const half* keys [[buffer(1)]],
+    device const half* values [[buffer(2)]],
+    device const SequenceAttnMetaGPU* seq [[buffer(3)]],
+    device const int* tables [[buffer(4)]],
+    device half* out [[buffer(5)]],
+    constant uint& heads [[buffer(6)]],
+    constant uint& kv_heads [[buffer(7)]],
+    constant uint& width [[buffer(8)]],
+    constant float& scale [[buffer(9)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    SequenceAttnMetaGPU meta=seq[group.z];
+    uint start=group.y*8, head=group.x;
+    if (start>=uint(meta.q_len)) return;
+    uint n=min(8u,uint(meta.q_len)-start);
+    uint r=fragment_row(lane), c=fragment_col(lane);
+    uint token=uint(meta.q_start)+start+min(r,n-1);
+    uint qpos=uint(meta.kv_len-meta.q_len)+start;
+    uint kvhead=head/(heads/kv_heads), kvstride=kv_heads*128;
+    ulong qbase=(ulong(token)*heads+head)*128;
+    using H=simdgroup_matrix<half,8,8>;
+    using F=simdgroup_matrix<float,8,8>;
+    H query[16];
+    F acc[16];
+    for (uint d=0;d<16;++d) {
+        half2 v=*reinterpret_cast<device const half2*>(q+qbase+8*d+c);
+        query[d].thread_elements()[0]=v.x;
+        query[d].thread_elements()[1]=v.y;
+        acc[d]=make_filled_simdgroup_matrix<float,8,8>(0);
+    }
+    float peak=-INFINITY, denom=0;
+    for (uint t=0;t<qpos+n;t+=16) {
+        uint block=tables[meta.block_table_offset+t/16];
+        ulong base=ulong(block)*16*kvstride+kvhead*128;
+        F logits[2];
+        for (uint h=0;h<2;++h) logits[h]=make_filled_simdgroup_matrix<float,8,8>(0);
+        for (uint d=0;d<16;++d) {
+            for (uint h=0;h<2;++h) {
+                H k;
+                // Every physical page has 16 slots. Mask scores outside
+                // the query's causal prefix before the softmax.
+                simdgroup_load(k,keys+base+h*8*kvstride+8*d,kvstride,ulong2(0),true);
+                simdgroup_multiply_accumulate(logits[h],query[d],k,logits[h]);
+            }
+        }
+        float4 scores;
+        for (uint j=0;j<4;++j) {
+            uint col=t+(j/2)*8+c+j%2;
+            scores[j]=col<=qpos+min(r,n-1) ? logits[j/2].thread_elements()[j%2]*scale : -INFINITY;
+        }
+        float best=max(max(scores.x,scores.y),max(scores.z,scores.w));
+        best=max(best,simd_shuffle_xor(best,1));
+        best=max(best,simd_shuffle_xor(best,8));
+        best=max(best,peak);
+        float alpha=exp(peak-best);
+        peak=best;
+        float4 prob=exp(scores-best);
+        float sum=dot(prob,float4(1));
+        sum+=simd_shuffle_xor(sum,1);
+        sum+=simd_shuffle_xor(sum,8);
+        denom=denom*alpha+sum;
+        H p[2];
+        for (uint j=0;j<4;++j) p[j/2].thread_elements()[j%2]=half(prob[j]);
+        for (uint d=0;d<16;++d) {
+            acc[d].thread_elements()[0]*=alpha;
+            acc[d].thread_elements()[1]*=alpha;
+            for (uint h=0;h<2;++h) {
+                H v;
+                // Never multiply a masked zero by a stale NaN in a partial page.
+                uint vr=min(h*8+r,qpos+n-t-1);
+                half2 pair=*reinterpret_cast<device const half2*>(values+base+vr*kvstride+d*8+c);
+                v.thread_elements()[0]=pair.x;
+                v.thread_elements()[1]=pair.y;
+                simdgroup_multiply_accumulate(acc[d],p[h],v,acc[d]);
+            }
+        }
+    }
+    if (r<n) for (uint d=0;d<16;++d) {
+        float2 v=float2(acc[d].thread_elements()[0],acc[d].thread_elements()[1]);
+        *reinterpret_cast<device half2*>(out+qbase+d*8+c)=half2(v/denom);
+    }
+}
+
+// A different fragment layout would silently permute logits. Check the actual
+// SIMD mapping once on the device before enabling register-tiled kernels.
+kernel void check_fragment_layout(device float* result [[buffer(0)]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    simdgroup_matrix<half,8,8> h;
+    simdgroup_matrix<float,8,8> f;
+    for (uint i=0; i<2; ++i) {
+        uint idx=fragment_row(lane)*8+fragment_col(lane)+i;
+        h.thread_elements()[i]=half(idx);
+        f.thread_elements()[i]=float(idx);
+    }
+    simdgroup_store(f,result,8);
+    simdgroup_store(h,reinterpret_cast<device half*>(result+64),8);
+}

@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -269,23 +272,95 @@ void make_mixed_model(carbon::ModelWeights& w, carbon::Tokenizer& tok) {
     w = std::move(copy);
 }
 
+// Generate a real-format, intentionally unaligned Safetensors file so
+// CPU/GPU parity also covers loading, transposition and projection fusion.
+void load_affine_fixture(carbon::ModelWeights& w, carbon::Tokenizer& tok) {
+    char path[] = "/tmp/carbon-mlx-XXXXXX";
+    ASSERT_TRUE(mkdtemp(path), "Cannot create fixture directory");
+    const std::filesystem::path dir(path);
+    std::ofstream(dir / "config.json") << R"({
+        "model_type":"qwen2", "num_hidden_layers":1, "hidden_size":256,
+        "vocab_size":1024, "num_attention_heads":2, "num_key_value_heads":1,
+        "intermediate_size":512, "quantization":{"bits":4,"group_size":64}
+    })";
+    std::mt19937 rng(72);
+    std::ostringstream header;
+    std::vector<uint32_t> words;
+    header << "{";
+    auto tensor = [&](std::string name, bool packed, unsigned rows, unsigned cols, float val) {
+        size_t start = words.size() * 4;
+        if (start) header << ",";
+        header << "\"" << name << "\":{\"dtype\":\"" << (packed ? "U32" : "F16") << "\",\"shape\":[" << rows;
+        if (cols) header << "," << cols;
+        unsigned count = rows * std::max(1u, cols);
+        for (unsigned i = 0; i < count; i += packed ? 1 : 2) {
+            uint32_t v = carbon::fp32_to_fp16(val);
+            words.push_back(packed ? rng() : (v | (v << 16)));
+        }
+        header << "],\"data_offsets\":[" << start << "," << words.size() * 4 << "]}";
+    };
+    auto matrix = [&](std::string name, unsigned rows, unsigned cols) {
+        tensor(name + ".weight", true, rows, cols / 8, 0);
+        tensor(name + ".scales", false, rows, cols / 64, 0.0078125f);
+        tensor(name + ".biases", false, rows, cols / 64, -0.05859375f);
+    };
+    matrix("model.embed_tokens", 1024, 256);
+    auto first_word = words.front();
+    tensor("model.norm.weight", false, 256, 0, 1);
+    std::string lp = "model.layers.0.";
+    tensor(lp + "input_layernorm.weight", false, 256, 0, 1);
+    tensor(lp + "post_attention_layernorm.weight", false, 256, 0, 1);
+    matrix(lp + "self_attn.q_proj", 256, 256);
+    matrix(lp + "self_attn.k_proj", 128, 256);
+    matrix(lp + "self_attn.v_proj", 128, 256);
+    matrix(lp + "self_attn.o_proj", 256, 256);
+    matrix(lp + "mlp.gate_proj", 512, 256);
+    matrix(lp + "mlp.up_proj", 512, 256);
+    matrix(lp + "mlp.down_proj", 256, 512);
+    header << "}";
+    auto json = header.str();
+    if (json.size() % 2 == 0) json += ' ';
+    uint64_t size = json.size();
+    std::ofstream file(dir / "model.safetensors", std::ios::binary);
+    file.write(reinterpret_cast<const char*>(&size), 8);
+    file.write(json.data(), size);
+    file.write(reinterpret_cast<const char*>(words.data()), words.size() * 4);
+    file.close();
+    carbon::ModelLoader::load(path, w, tok);
+    std::filesystem::remove_all(dir);
+    ASSERT_TRUE(w.tok_embeddings.dtype == carbon::WeightDType::Q4_A64, "Wrong affine dtype");
+    float row[256];
+    carbon::unpack_weight_row(w.tok_embeddings, 0, row);
+    for (unsigned i = 0; i < 8; ++i) {
+        float expected = ((first_word >> (i * 4)) & 15) * 0.0078125f - 0.05859375f;
+        ASSERT_TRUE(row[i] == expected, "Affine nibble order changed");
+    }
+}
+
 void test_metal_vs_neon_parity_if_available() {
     auto metal = carbon::create_metal_backend();
     if (!metal) {
-        std::printf("[SKIP] Metal GPU device unavailable in sandbox; run outside sandbox to verify Metal parity\n");
+        std::printf(
+            "[SKIP] Metal GPU device unavailable in sandbox; run outside sandbox to verify Metal parity\n");
         return;
     }
 
     std::printf("[INFO] Testing Metal GPU (%s) vs ARM NEON numerical parity...\n",
                 metal->info().device_name.c_str());
 
-    // Test both Q4_G32 and FP16, including Qwen2.5 QKV bias + Qwen3 QK-Norm + M=1, M=4, M=37, and Split-K (kv_len=160)!
-    for (carbon::WeightDType dt : {carbon::WeightDType::Q4_G32, carbon::WeightDType::FP16, carbon::WeightDType::AUTO}) {
+    // Test both Q4_G32 and FP16, including Qwen2.5 QKV bias + Qwen3 QK-Norm + M=1, M=4, M=37, and Split-K
+    // (kv_len=160)!
+    for (carbon::WeightDType dt : {carbon::WeightDType::Q4_G32, carbon::WeightDType::FP16,
+                                   carbon::WeightDType::AUTO, carbon::WeightDType::Q4_A64}) {
         carbon::ModelWeights w;
         carbon::Tokenizer tok;
-        carbon::ModelLoader::build_synthetic_model("tiny", w, tok,
-            dt == carbon::WeightDType::AUTO ? carbon::WeightDType::FP16 : dt, 777);
-        if (dt == carbon::WeightDType::AUTO) make_mixed_model(w, tok);
+        if (dt == carbon::WeightDType::Q4_A64) {
+            load_affine_fixture(w, tok);
+        } else {
+            carbon::ModelLoader::build_synthetic_model(
+                "tiny", w, tok, dt == carbon::WeightDType::AUTO ? carbon::WeightDType::FP16 : dt, 777);
+            if (dt == carbon::WeightDType::AUTO) make_mixed_model(w, tok);
+        }
 
         // Enable both Qwen2.5 QKV bias and Qwen3 QK-Norm to exercise every fused shader branch!
         w.config.has_qkv_bias = true;
@@ -346,6 +421,18 @@ void test_metal_vs_neon_parity_if_available() {
         }
         ASSERT_TRUE(max_diff_prefill < 0.05f, "Metal vs NEON prefill (M=159 simdgroup_matrix) logit diff > 0.05");
         ASSERT_TRUE(g_metal == g_neon, "Metal vs NEON prefill greedy argmax mismatch");
+
+        if (dt == carbon::WeightDType::Q4_A64) {
+            // Tail rows in the 32-row tile and a partially filled KV page.
+            sm.q_len = sm.kv_len = inp.total_tokens = 25;
+            logit_idx = 24;
+            m_back->forward(inp, &g_metal);
+            n_back->forward(inp, &g_neon);
+            m_back->read_logits_row_fp32(0, lm.data());
+            n_back->read_logits_row_fp32(0, ln.data());
+            for (uint32_t v = 0; v < w.config.vocab_size; ++v)
+                ASSERT_TRUE(std::fabs(lm[v]-ln[v]) < 0.05f, "Affine partial-tile parity");
+        }
 
         // Step B: Decode M = 1 at kv_len = 160 (triggers Split-K FlashDecoding + q4_gemv_m1!)
         int32_t d_tok = g_metal;

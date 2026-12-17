@@ -221,8 +221,8 @@ public:
         for (uint32_t m = 0; m < M; ++m) {
             int32_t tok = input.token_ids[m];
             float* dst = act_x_.data() + static_cast<size_t>(m) * H;
-            if (is_k_quant(emb.dtype)) {
-                unpack_k_row(emb, tok, dst);
+            if (uses_unpacked_row(emb.dtype)) {
+                unpack_weight_row(emb, tok, dst);
             } else if (emb.dtype == WeightDType::FP16) {
                 const uint16_t* src = emb.data.as<uint16_t>() + static_cast<size_t>(tok) * H;
                 for (uint32_t i = 0; i < H; ++i) dst[i] = fp16_to_fp32(src[i]);
@@ -462,10 +462,10 @@ private:
             const uint32_t n_end = std::min(N, n_start + kChunk);
             for (uint32_t n = n_start; n < n_end; ++n) {
                 const float b_val = bias ? bias[n] : 0.0f;
-                if (is_k_quant(w.dtype)) {
+                if (uses_unpacked_row(w.dtype)) {
                     thread_local std::vector<float> row;
                     row.resize(K);
-                    unpack_k_row(w, n, row.data());
+                    unpack_weight_row(w, n, row.data());
                     for (uint32_t m = 0; m < M; ++m) {
                         auto idx = size_t(m) * N + n;
                         float v = std::inner_product(row.begin(), row.end(), x + size_t(m) * K, b_val);
@@ -506,17 +506,17 @@ private:
             const uint32_t r_end = std::min(inter_dim, r_start + kChunk);
             for (uint32_t r = r_start; r < r_end; ++r) {
                 thread_local std::vector<float> gate, up;
-                if (is_k_quant(w_gu.dtype)) {
+                if (uses_unpacked_row(w_gu.dtype)) {
                     gate.resize(K);
                     up.resize(K);
-                    unpack_k_row(w_gu, r, gate.data());
-                    unpack_k_row(w_gu, r + inter_dim, up.data());
+                    unpack_weight_row(w_gu, r, gate.data());
+                    unpack_weight_row(w_gu, r + inter_dim, up.data());
                 }
                 for (uint32_t m = 0; m < M; ++m) {
                     const float* xm = x + static_cast<size_t>(m) * K;
                     float gv = 0.0f;
                     float uv = 0.0f;
-                    if (is_k_quant(w_gu.dtype)) {
+                    if (uses_unpacked_row(w_gu.dtype)) {
                         gv = std::inner_product(gate.begin(), gate.end(), xm, 0.0f);
                         uv = std::inner_product(up.begin(), up.end(), xm, 0.0f);
                     } else if (w_gu.dtype == WeightDType::Q4_G32) {

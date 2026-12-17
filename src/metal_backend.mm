@@ -92,10 +92,18 @@ public:
 
         dummy_buf_ = [device_ newBufferWithLength:64 options:MTLResourceStorageModeShared];
 
+        const auto affine = [](const QuantMatrix& w) { return w.dtype == WeightDType::Q4_A64; };
+        bool uses_affine = affine(weights.tok_embeddings) || (!weights.lm_head_tied && affine(weights.lm_head));
+        for (const auto& l : weights.layers)
+            uses_affine |= affine(l.w_qkv) || affine(l.w_o) || affine(l.w_gate_up) || affine(l.w_down);
+        register_tiles_ = (uses_affine || cfg_.head_dim == 128) && check_fragment_layout();
+        if (uses_affine && !register_tiles_)
+            throw std::runtime_error("Unsupported Metal SIMD layout for affine Q4. Use --backend neon.");
+
         // Zero-copy bind global weights
         emb_dtype_ = weights.tok_embeddings.dtype;
         emb_data_ = wrap_aligned_nocopy(device_, weights.tok_embeddings.data);
-        if (emb_dtype_ == WeightDType::Q4_G32) {
+        if (emb_dtype_ == WeightDType::Q4_G32 || emb_dtype_ == WeightDType::Q4_A64) {
             emb_scales_ = wrap_aligned_nocopy(device_, weights.tok_embeddings.scales);
         }
 
@@ -109,7 +117,7 @@ public:
         } else {
             lm_head_dtype_ = weights.lm_head.dtype;
             lm_head_data_ = wrap_aligned_nocopy(device_, weights.lm_head.data);
-            if (lm_head_dtype_ == WeightDType::Q4_G32) {
+            if (lm_head_dtype_ == WeightDType::Q4_G32 || lm_head_dtype_ == WeightDType::Q4_A64) {
                 lm_head_scales_ = wrap_aligned_nocopy(device_, weights.lm_head.scales);
             }
         }
@@ -274,13 +282,14 @@ public:
                 [enc dispatchThreadgroups:MTLSizeMake((vec_cols + 63) / 64, M, 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             } else {
-                [enc setComputePipelineState:pso_emb_q4_];
+                bool affine = emb_dtype_ == WeightDType::Q4_A64;
+                [enc setComputePipelineState:(affine ? pso_affine_embedding_ : pso_emb_q4_)];
                 [enc setBuffer:buf_tokens_ offset:0 atIndex:0];
                 [enc setBuffer:emb_data_ offset:0 atIndex:1];
                 [enc setBuffer:emb_scales_ offset:0 atIndex:2];
                 [enc setBuffer:act_x_ offset:0 atIndex:3];
                 [enc setBytes:&H length:sizeof(uint32_t) atIndex:4];
-                [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
+                if (!affine) [enc setBytes:&M length:sizeof(uint32_t) atIndex:5];
                 uint32_t chunks = H >> 3;
                 [enc dispatchThreadgroups:MTLSizeMake((chunks + 63) / 64, M, 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -346,7 +355,7 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake(cfg_.num_q_heads, input.num_seqs, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 } else if (max_q_len >= 8 && cfg_.head_dim <= 128 && (cfg_.head_dim % 8 == 0)) {
-                    [enc setComputePipelineState:pso_flash_prefill_mma_];
+                    [enc setComputePipelineState:(register_tiles_ && cfg_.head_dim == 128 ? pso_flash_128_ : pso_flash_prefill_mma_)];
                     [enc setBuffer:act_q_ offset:0 atIndex:0];
                     [enc setBuffer:lw.k_cache offset:0 atIndex:1];
                     [enc setBuffer:lw.v_cache offset:0 atIndex:2];
@@ -465,6 +474,9 @@ private:
 
     // Compiled Pipeline States
     id<MTLComputePipelineState> pso_emb_fp16_ = nil;
+    bool register_tiles_ = false;
+    id<MTLComputePipelineState> pso_affine_embedding_ = nil;
+    id<MTLComputePipelineState> affine_pipelines_[2][4][3] = {};
     id<MTLComputePipelineState> pso_emb_q4_ = nil;
     id<MTLComputePipelineState> pso_rmsnorm_ = nil;
     id<MTLComputePipelineState> pso_gather_rmsnorm_ = nil;
@@ -482,7 +494,7 @@ private:
 
     id<MTLComputePipelineState> pso_rope_kv_ = nil;
     id<MTLComputePipelineState> pso_flash_ragged_ = nil;
-    id<MTLComputePipelineState> pso_flash_prefill_mma_ = nil;
+    id<MTLComputePipelineState> pso_flash_prefill_mma_ = nil, pso_flash_128_ = nil;
     id<MTLComputePipelineState> pso_flash_splitk_ = nil;
     id<MTLComputePipelineState> pso_flash_reduce_ = nil;
     id<MTLComputePipelineState> pso_argmax_ = nil;
@@ -544,8 +556,33 @@ private:
         return pso;
     }
 
+    bool check_fragment_layout() {
+        @autoreleasepool {
+            auto pso = make_pso("check_fragment_layout");
+            if (pso.threadExecutionWidth != 32) return false;
+            auto buffer = [device_ newBufferWithLength:64 * (sizeof(float) + sizeof(uint16_t))
+                                               options:MTLResourceStorageModeShared];
+            if (!buffer) return false;
+            auto cmd = [queue_ commandBuffer];
+            auto enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:buffer offset:0 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.error) return false;
+            const auto* f = static_cast<const float*>(buffer.contents);
+            const auto* h = reinterpret_cast<const uint16_t*>(f + 64);
+            for (int i = 0; i < 64; ++i)
+                if (f[i] != i || fp16_to_fp32(h[i]) != i) return false;
+            return true;
+        }
+    }
+
     void compile_pipelines() {
         pso_emb_fp16_ = make_pso("embedding_lookup_fp16");
+        pso_affine_embedding_ = make_pso("affine_embedding");
         pso_emb_q4_ = make_pso("embedding_lookup_q4");
         pso_rmsnorm_ = make_pso("rmsnorm_fp16");
         pso_gather_rmsnorm_ = make_pso("gather_rmsnorm_fp16");
@@ -564,6 +601,7 @@ private:
         pso_rope_kv_ = make_pso("fused_rope_and_paged_kv_write");
         pso_flash_ragged_ = make_pso("paged_flash_attention_ragged");
         pso_flash_prefill_mma_ = make_pso("paged_flash_prefill_mma");
+        pso_flash_128_ = make_pso("paged_flash_128");
         pso_flash_splitk_ = make_pso("paged_flash_decoding_splitk");
         pso_flash_reduce_ = make_pso("paged_flash_decoding_reduce");
         pso_argmax_ = make_pso("argmax_fp16");
@@ -610,6 +648,34 @@ private:
     void encode_quantized(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
                           id<MTLBuffer> scales, WeightDType dtype, id<MTLBuffer> bias, id<MTLBuffer> residual,
                           id<MTLBuffer> y, uint32_t M, uint32_t N, uint32_t K, bool fused) {
+        if (dtype == WeightDType::Q4_A64) {
+            const char* names[] = {"affine_vector", "affine_8", "affine_32", "affine_64"};
+            unsigned v = M == 1 ? 0 : M <= 8 ? 1 : M <= 32 ? 2 : 3;
+            unsigned bm = v == 0 ? 1 : v == 1 ? 8 : v == 2 ? 32 : 64;
+            // Short batches split the reduction across SIMD groups to expose
+            // parallelism. Large vocabulary projections have enough rows already.
+            unsigned mode = v < 2 && N < 65536 ? (M == 1 ? 1 : 2) : 0;
+            uint32_t parts = 1u << mode;
+            auto& p = affine_pipelines_[fused][v][mode];
+            if (!p) {
+                auto constants = [MTLFunctionConstantValues new];
+                [constants setConstantValue:&fused type:MTLDataTypeBool atIndex:1];
+                [constants setConstantValue:&parts type:MTLDataTypeUInt atIndex:2];
+                p = make_pso(names[v], constants);
+            }
+            uint32_t shape[] = {M, N, K, (bias ? 1u : 0u) | (residual ? 2u : 0u)};
+            [enc setComputePipelineState:p];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w offset:0 atIndex:1];
+            [enc setBuffer:(bias ?: dummy_buf_) offset:0 atIndex:2];
+            [enc setBuffer:(residual ?: dummy_buf_) offset:0 atIndex:3];
+            [enc setBuffer:y offset:0 atIndex:4];
+            [enc setBytes:shape length:sizeof(shape) atIndex:5];
+            [enc setBuffer:scales offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(parts == 1 ? (N + 31) / 32 : N / 8, (M + bm - 1) / bm, 1)
+                threadsPerThreadgroup:MTLSizeMake(parts == 1 ? 128 : 32 * parts, 1, 1)];
+            return;
+        }
         auto dispatch = [&](id<MTLComputeCommandEncoder> e, Kernel variant, id<MTLBuffer> input,
                             id<MTLBuffer> output, uint32_t rows) {
             uint32_t shape[] = {rows, N, K, (bias ? 1u : 0u) | (residual ? 2u : 0u)};
@@ -709,7 +775,7 @@ private:
     void encode_linear(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w_data,
                        id<MTLBuffer> w_scales, WeightDType dtype, id<MTLBuffer> bias, id<MTLBuffer> residual,
                        id<MTLBuffer> y, uint32_t M, uint32_t N, uint32_t K) {
-        if (is_k_quant(dtype) || dtype == WeightDType::Q4_G32) {
+        if (is_k_quant(dtype) || dtype == WeightDType::Q4_G32 || dtype == WeightDType::Q4_A64) {
             encode_quantized(enc,x,w_data,w_scales,dtype,bias,residual,y,M,N,K,false);
             return;
         }
@@ -756,7 +822,7 @@ private:
         uint32_t M,
         uint32_t inter_dim,
         uint32_t K) {
-        if (is_k_quant(dtype) || dtype == WeightDType::Q4_G32) {
+        if (is_k_quant(dtype) || dtype == WeightDType::Q4_G32 || dtype == WeightDType::Q4_A64) {
             encode_quantized(enc,x,w_data,w_scales,dtype,nil,nil,y,M,inter_dim,K,true);
             return;
         }
