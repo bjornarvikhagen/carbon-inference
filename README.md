@@ -2,6 +2,22 @@
 
 A zero-dependency, low-level C++20 / Objective-C++20 / Metal 3 LLM inference serving engine built from scratch for Apple Silicon unified memory. Optimized for both single-stream decode latency and high-concurrency aggregate tokens/sec across **Llama 3**, **Qwen 2.5**, and **Qwen 3** models.
 
+## Run a 4-bit MLX checkpoint
+
+Carbon can run [Qwen2.5-1.5B-Instruct-4bit](https://huggingface.co/mlx-community/Qwen2.5-1.5B-Instruct-4bit/tree/8b403126fc14f14cfc99bb4cfa72ecbc129ea677) directly with Metal. Place the complete checkpoint in the directory below, including its configuration and tokenizer.
+
+```bash
+make -j6
+model=models/qwen2.5-1.5b-instruct-mlx-4bit
+build/carbon-eval "$model" tests/sample.txt auto
+build/carbon-eval "$model" speed auto 3
+build/carbon-serve --model "$model" --dtype auto --port 8080
+```
+
+Use `--dtype auto` for this format. Carbon preserves the original 4-bit codes and FP16 scale and bias per group of 64. Packed matrices need complete 8×64 tiles. Other quantized Safetensors layouts and conversion from affine Q4 to GGUF are unsupported. The Metal backend checks the GPU matrix layout before enabling the optimized kernels. A CPU reference is available via `--backend neon`.
+
+[See the M3 Pro comparison with MLX](BENCHMARKS.md) for measured results and rerun instructions.
+
 ## Architecture Highlights
 
 1. **Custom Metal 3 GPU Kernels (`kernels/kernels.metal`)**
@@ -47,7 +63,7 @@ A zero-dependency, low-level C++20 / Objective-C++20 / Metal 3 LLM inference ser
 - `--dtype q4` converts weights to symmetric Q4_G32. For this mode, start from a floating-point model when possible. Requantizing Q4_K_M changes both asymmetric scales and higher-precision tensors.
 - `--dtype fp16` expands all matrices to FP16. This uses more memory and cannot recover information discarded by a quantized checkpoint.
 
-The Metal backend times eligible kernels on first use with separate scratch buffers. It caches the fastest candidate by precision, operation, matrix dimensions and batch-size bucket for the lifetime of the backend. Set `CARBON_TRACE_TUNING=1` to print the choices. First-use latency includes pipeline specialization and timing. The fixed-batch benchmark warms these paths before measuring them.
+The affine Q4 path uses separate single-row and batched kernels. For GGUF and symmetric Q4, the Metal backend times eligible kernels on first use with separate scratch buffers. It caches the fastest candidate by precision, operation, matrix dimensions and batch-size bucket for the lifetime of the backend. Set `CARBON_TRACE_TUNING=1` to print the choices. First-use latency includes pipeline specialization and timing. The fixed-batch benchmark warms these paths before measuring them.
 
 ```bash
 model=models/qwen2.5-1.5b-instruct-q4_k_m.gguf
