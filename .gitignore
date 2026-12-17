@@ -1,0 +1,7 @@
+build/
+*.metallib
+*.air
+*.gguf
+*.safetensors
+models/
+.DS_Store

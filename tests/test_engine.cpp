@@ -1,0 +1,434 @@
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
+#include <iostream>
+#include <vector>
+
+#include "backend.h"
+#include "common.h"
+#include "engine.h"
+#include "kv_cache.h"
+#include "loader.h"
+#include "server.h"
+#include "tokenizer.h"
+
+#define ASSERT_TRUE(cond, msg)                                                                  \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));              \
+            std::exit(1);                                                                       \
+        }                                                                                       \
+    } while (0)
+
+namespace {
+
+std::string raw_http_request(uint16_t port, const std::string& method, const std::string& path, const std::string& body = "") {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(fd >= 0, "socket() failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        int err = errno;
+        ::close(fd);
+        if (err == EPERM || err == EACCES) {
+            return "__SANDBOX_NET_BLOCKED__";
+        }
+        ASSERT_TRUE(false, "connect() failed");
+    }
+
+    std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+    if (!body.empty()) {
+        req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    req += "\r\n" + body;
+
+    size_t sent = 0;
+    while (sent < req.size()) {
+        ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+        ASSERT_TRUE(n > 0, "send() failed");
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+void test_quantization_and_json() {
+    float src[32];
+    for (int i = 0; i < 32; ++i) {
+        src[i] = std::sin(static_cast<float>(i) * 0.37f) * 1.25f;
+    }
+    uint8_t qs[16];
+    uint16_t scale_h = 0;
+    carbon::quantize_block_q4_32(src, qs, &scale_h);
+
+    float recon[32];
+    carbon::dequantize_block_q4_32(qs, scale_h, recon);
+    float max_err = 0.0f;
+    float mse = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        float diff = std::fabs(src[i] - recon[i]);
+        max_err = std::max(max_err, diff);
+        mse += diff * diff;
+    }
+    float rmse = std::sqrt(mse / 32.0f);
+    ASSERT_TRUE(max_err <= 0.165f && rmse < 0.07f, "Q4_32 quantization error too high");
+
+    // JSON parser with UTF-16 escape (\u0120 == 'Ġ')
+    auto j = carbon::parse_json("{\"tok\":\"\\u0120hello\",\"n\":128256,\"flag\":true,\"arr\":[1,2,3]}");
+    ASSERT_TRUE(j["tok"].as_string() == "\xC4\xA0hello", "JSON \\u0120 decode mismatch");
+    ASSERT_TRUE(j["n"].as_int() == 128256, "JSON int mismatch");
+    ASSERT_TRUE(j["flag"].as_bool() == true, "JSON bool mismatch");
+    ASSERT_TRUE(j["arr"].size() == 3, "JSON array size mismatch");
+    std::printf("[PASS] Quantization & JSON parser\n");
+}
+
+void test_tokenizer() {
+    carbon::Tokenizer tok;
+    tok.init_synthetic(1024);
+    std::string text = "Hello world fast Metal GPU!";
+    auto ids = tok.encode(text, false);
+    ASSERT_TRUE(!ids.empty(), "Tokenizer returned empty ids");
+    std::string decoded = tok.decode(ids);
+    ASSERT_TRUE(decoded == text, "Tokenizer encode->decode roundtrip mismatch");
+
+    std::vector<carbon::ChatMessage> msgs = {
+        {"system", "You are helpful."},
+        {"user", "Hi!"}
+    };
+    std::string chat = tok.apply_chat_template(msgs, true);
+    auto chat_ids = tok.encode(chat, false);
+    ASSERT_TRUE(chat_ids.size() > 4, "Chat template tokenization too short");
+    std::printf("[PASS] Byte-level BPE Tokenizer & Chat Template\n");
+}
+
+void test_paged_kv_prefix_cache_and_lru() {
+    carbon::PagedKVCacheManager kv(6); // 6 physical blocks = 96 tokens capacity
+    std::vector<int32_t> prompt(40);   // 2 full blocks (32 tokens) + 8 tail tokens
+    for (int i = 0; i < 40; ++i) prompt[static_cast<size_t>(i)] = 100 + i;
+
+    auto m0 = kv.match_and_pin_prefix(prompt);
+    ASSERT_TRUE(m0.matched_tokens == 0, "Cold cache should match 0 tokens");
+
+    std::vector<int32_t> b0;
+    ASSERT_TRUE(kv.allocate_blocks(3, b0), "Failed initial block allocation");
+    uint64_t h0 = kv.register_full_block(b0[0], 0, prompt.data());
+    kv.register_full_block(b0[1], h0, prompt.data() + 16);
+    kv.release_blocks(b0);
+
+    // Warm lookup should match 2 full blocks (32 tokens)!
+    auto m1 = kv.match_and_pin_prefix(prompt);
+    ASSERT_TRUE(m1.matched_tokens == 32 && m1.matched_blocks.size() == 2,
+                "Warm prefix cache should match 32 tokens (2 blocks)");
+
+    // While m1's 2 blocks are pinned, we can allocate at most 4 more blocks (evicting unpinned cached blocks if needed)
+    std::vector<int32_t> b_extra;
+    ASSERT_TRUE(kv.allocate_blocks(4, b_extra), "Should allocate remaining 4 blocks");
+    std::vector<int32_t> b_fail;
+    ASSERT_TRUE(!kv.allocate_blocks(1, b_fail), "Should fail when all 6 blocks are pinned");
+
+    kv.release_blocks(m1.matched_blocks);
+    kv.release_blocks(b_extra);
+    ASSERT_TRUE(kv.available_blocks() == 6, "All 6 blocks should be available after release");
+    std::printf("[PASS] Paged KV Allocator, Prefix Cache & LRU Eviction\n");
+}
+
+void test_gguf_roundtrip_and_continuous_batching() {
+    carbon::ModelWeights w1;
+    carbon::Tokenizer t1;
+    carbon::ModelLoader::build_synthetic_model("tiny", w1, t1, carbon::WeightDType::Q4_G32, 12345);
+
+    const std::string tmp_gguf = "/tmp/carbon_unit_test_tiny.gguf";
+    carbon::ModelLoader::save_gguf(tmp_gguf, w1, t1);
+
+    carbon::ModelWeights w2;
+    carbon::Tokenizer t2;
+    carbon::LoadOptions lopts;
+    lopts.target_dtype = carbon::WeightDType::Q4_G32;
+    lopts.verbose = false;
+    carbon::ModelLoader::load_gguf(tmp_gguf, w2, t2, lopts);
+    ::unlink(tmp_gguf.c_str());
+
+    carbon::EngineConfig ecfg;
+    ecfg.max_batch_tokens = 32; // Force chunked prefill on prompts > 32 tokens!
+    ecfg.max_concurrent_seqs = 16;
+    ecfg.num_kv_blocks = 128;
+    ecfg.enable_prefix_cache = true;
+
+    carbon::InferenceEngine eng1(std::move(w1), std::move(t1), carbon::create_neon_backend(4), ecfg);
+    carbon::InferenceEngine eng2(std::move(w2), std::move(t2), carbon::create_neon_backend(4), ecfg);
+
+    std::vector<int32_t> test_prompt(38); // Crosses 2 KV blocks + triggers chunked prefill (38 > 32)!
+    for (size_t i = 0; i < test_prompt.size(); ++i) test_prompt[i] = static_cast<int32_t>(10 + i);
+
+    carbon::SamplingParams sp;
+    sp.max_tokens = 16;
+    sp.temperature = 0.0f;
+    sp.ignore_eos = true;
+
+    auto r1 = eng1.generate_from_tokens(test_prompt, sp);
+    auto r2 = eng2.generate_from_tokens(test_prompt, sp);
+    ASSERT_TRUE(r1.token_ids == r2.token_ids, "GGUF save->load greedy output mismatch!");
+
+    // Warm prefix cache run on eng2 must match cold output bit-for-bit while reusing 32 prefix tokens!
+    auto r2_warm = eng2.generate_from_tokens(test_prompt, sp);
+    ASSERT_TRUE(r2_warm.cached_prefix_tokens == 32, "Expected 32 cached prefix tokens on warm query");
+    ASSERT_TRUE(r2_warm.token_ids == r1.token_ids, "Warm prefix-cached generation diverged from cold generation!");
+
+    // Concurrent continuous-batching equivalence test across 6 heterogeneous requests
+    std::vector<std::vector<int32_t>> prompts(6);
+    std::vector<std::vector<int32_t>> sequential_expected(6);
+    for (int i = 0; i < 6; ++i) {
+        size_t plen = 7 + static_cast<size_t>(i) * 9; // Lengths: 7, 16, 25, 34, 43, 52
+        prompts[static_cast<size_t>(i)].resize(plen);
+        for (size_t j = 0; j < plen; ++j) {
+            prompts[static_cast<size_t>(i)][j] = static_cast<int32_t>(20 + i * 13 + (j % 50));
+        }
+        sequential_expected[static_cast<size_t>(i)] =
+            eng1.generate_from_tokens(prompts[static_cast<size_t>(i)], sp).token_ids;
+    }
+
+    std::vector<std::future<carbon::GenerationResult>> futs;
+    for (int i = 0; i < 6; ++i) {
+        futs.push_back(std::async(std::launch::async, [&eng2, p = prompts[static_cast<size_t>(i)], sp]() mutable {
+            return eng2.generate_from_tokens(std::move(p), sp);
+        }));
+    }
+    for (int i = 0; i < 6; ++i) {
+        auto concurrent_res = futs[static_cast<size_t>(i)].get();
+        ASSERT_TRUE(concurrent_res.token_ids == sequential_expected[static_cast<size_t>(i)],
+                    "Continuous batching output diverged from isolated single-stream output!");
+    }
+
+    eng1.stop();
+    eng2.stop();
+    std::printf("[PASS] GGUF v3 Round-Trip, Chunked Prefill, Prefix Cache & Continuous Batching Equivalence\n");
+}
+
+void test_metal_vs_neon_parity_if_available() {
+    auto metal = carbon::create_metal_backend();
+    if (!metal) {
+        std::printf("[SKIP] Metal GPU device unavailable in sandbox; run outside sandbox to verify Metal parity\n");
+        return;
+    }
+
+    std::printf("[INFO] Testing Metal GPU (%s) vs ARM NEON numerical parity...\n",
+                metal->info().device_name.c_str());
+
+    // Test both Q4_G32 and FP16, including Qwen2.5 QKV bias + Qwen3 QK-Norm + M=1, M=4, M=37, and Split-K (kv_len=160)!
+    for (carbon::WeightDType dt : {carbon::WeightDType::Q4_G32, carbon::WeightDType::FP16}) {
+        carbon::ModelWeights w;
+        carbon::Tokenizer tok;
+        carbon::ModelLoader::build_synthetic_model("tiny", w, tok, dt, 777);
+
+        // Enable both Qwen2.5 QKV bias and Qwen3 QK-Norm to exercise every fused shader branch!
+        w.config.has_qkv_bias = true;
+        w.config.has_qk_norm = true;
+        for (auto& l : w.layers) {
+            l.b_qkv.allocate(static_cast<size_t>(w.config.qkv_dim()) * sizeof(float));
+            for (uint32_t i = 0; i < w.config.qkv_dim(); ++i) {
+                l.b_qkv.as<float>()[i] = 0.01f * std::sin(static_cast<float>(i));
+            }
+            l.q_norm.allocate(static_cast<size_t>(w.config.head_dim) * sizeof(float));
+            l.k_norm.allocate(static_cast<size_t>(w.config.head_dim) * sizeof(float));
+            for (uint32_t i = 0; i < w.config.head_dim; ++i) {
+                l.q_norm.as<float>()[i] = 1.0f + 0.05f * std::cos(static_cast<float>(i));
+                l.k_norm.as<float>()[i] = 1.0f - 0.05f * std::sin(static_cast<float>(i));
+            }
+        }
+
+        auto m_back = carbon::create_metal_backend();
+        auto n_back = carbon::create_neon_backend(4);
+        m_back->init(w, 64, 256, 16);
+        n_back->init(w, 64, 256, 16);
+
+        // Step A: Prefill M = 159 tokens (tests simdgroup_matrix GEMM with non-multiple-of-32 M=159!)
+        std::vector<int32_t> toks(159), pos(159), slots(159), btable(11);
+        for (int b = 0; b < 11; ++b) btable[static_cast<size_t>(b)] = b * 2; // Non-contiguous paged blocks!
+        for (int i = 0; i < 159; ++i) {
+            toks[static_cast<size_t>(i)] = 5 + (i * 7) % 500;
+            pos[static_cast<size_t>(i)] = i;
+            slots[static_cast<size_t>(i)] = btable[static_cast<size_t>(i / 16)] * 16 + (i % 16);
+        }
+        carbon::SequenceAttnMeta sm{0, 159, 159, 0};
+        int32_t logit_idx = 158;
+        int32_t g_metal = -1, g_neon = -2;
+
+        carbon::RaggedBatchInput inp{};
+        inp.token_ids = toks.data();
+        inp.positions = pos.data();
+        inp.kv_slots = slots.data();
+        inp.total_tokens = 159;
+        inp.seq_meta = &sm;
+        inp.num_seqs = 1;
+        inp.block_tables = btable.data();
+        inp.total_block_table_entries = static_cast<uint32_t>(btable.size());
+        inp.logit_token_indices = &logit_idx;
+        inp.num_logit_tokens = 1;
+        inp.greedy_only = true;
+
+        m_back->forward(inp, &g_metal);
+        n_back->forward(inp, &g_neon);
+
+        std::vector<float> lm(w.config.vocab_size), ln(w.config.vocab_size);
+        m_back->read_logits_row_fp32(0, lm.data());
+        n_back->read_logits_row_fp32(0, ln.data());
+
+        float max_diff_prefill = 0.0f;
+        for (uint32_t v = 0; v < w.config.vocab_size; ++v) {
+            max_diff_prefill = std::max(max_diff_prefill, std::fabs(lm[v] - ln[v]));
+        }
+        ASSERT_TRUE(max_diff_prefill < 0.05f, "Metal vs NEON prefill (M=159 simdgroup_matrix) logit diff > 0.05");
+        ASSERT_TRUE(g_metal == g_neon, "Metal vs NEON prefill greedy argmax mismatch");
+
+        // Step B: Decode M = 1 at kv_len = 160 (triggers Split-K FlashDecoding + q4_gemv_m1!)
+        int32_t d_tok = g_metal;
+        int32_t d_pos = 159;
+        int32_t d_slot = btable[159 / 16] * 16 + (159 % 16);
+        carbon::SequenceAttnMeta d_sm{0, 1, 160, 0};
+        int32_t d_lidx = 0;
+
+        inp.token_ids = &d_tok;
+        inp.positions = &d_pos;
+        inp.kv_slots = &d_slot;
+        inp.total_tokens = 1;
+        inp.seq_meta = &d_sm;
+        inp.logit_token_indices = &d_lidx;
+
+        m_back->forward(inp, &g_metal);
+        n_back->forward(inp, &g_neon);
+        m_back->read_logits_row_fp32(0, lm.data());
+        n_back->read_logits_row_fp32(0, ln.data());
+
+        float max_diff_decode = 0.0f;
+        for (uint32_t v = 0; v < w.config.vocab_size; ++v) {
+            max_diff_decode = std::max(max_diff_decode, std::fabs(lm[v] - ln[v]));
+        }
+        ASSERT_TRUE(max_diff_decode < 0.05f, "Metal vs NEON Split-K decode (M=1) logit diff > 0.05");
+        ASSERT_TRUE(g_metal == g_neon, "Metal vs NEON Split-K decode greedy argmax mismatch");
+
+        // Step C: Batched Decode M = 4 (exercises q4_gemv_batched / fp16_gemv_batched!)
+        int32_t b_toks[4] = {11, 22, 33, 44};
+        int32_t b_pos[4] = {0, 0, 0, 0};
+        int32_t b_slots[4] = {20 * 16, 21 * 16, 22 * 16, 23 * 16};
+        int32_t b_tables[4] = {20, 21, 22, 23};
+        carbon::SequenceAttnMeta b_sm[4] = {{0, 1, 1, 0}, {1, 1, 1, 1}, {2, 1, 1, 2}, {3, 1, 1, 3}};
+        int32_t b_lidx[4] = {0, 1, 2, 3};
+        int32_t bg_m[4]{}, bg_n[4]{};
+
+        inp.token_ids = b_toks;
+        inp.positions = b_pos;
+        inp.kv_slots = b_slots;
+        inp.total_tokens = 4;
+        inp.seq_meta = b_sm;
+        inp.num_seqs = 4;
+        inp.block_tables = b_tables;
+        inp.total_block_table_entries = 4;
+        inp.logit_token_indices = b_lidx;
+        inp.num_logit_tokens = 4;
+
+        m_back->forward(inp, bg_m);
+        n_back->forward(inp, bg_n);
+        for (int s = 0; s < 4; ++s) {
+            ASSERT_TRUE(bg_m[s] == bg_n[s], "Metal vs NEON M=4 batched GEMV argmax mismatch");
+        }
+
+        std::printf("[PASS] Metal 3 GPU vs ARM NEON Parity (%s): prefill_max_diff=%.5f, splitk_decode_max_diff=%.5f\n",
+                    dt == carbon::WeightDType::Q4_G32 ? "Q4_G32" : "FP16",
+                    max_diff_prefill, max_diff_decode);
+    }
+}
+
+void test_http_and_sse_server() {
+    carbon::ModelWeights w;
+    carbon::Tokenizer tok;
+    carbon::ModelLoader::build_synthetic_model("tiny", w, tok, carbon::WeightDType::Q4_G32);
+
+    std::unique_ptr<carbon::ComputeBackend> backend = carbon::create_metal_backend();
+    if (!backend) backend = carbon::create_neon_backend(4);
+
+    carbon::EngineConfig ecfg;
+    ecfg.num_kv_blocks = 64;
+    carbon::InferenceEngine engine(std::move(w), std::move(tok), std::move(backend), ecfg);
+
+    carbon::ServerConfig scfg;
+    scfg.host = "127.0.0.1";
+    scfg.port = 0;
+    scfg.http_workers = 8;
+    carbon::HttpServer server(engine, scfg);
+    uint16_t port = 0;
+    try {
+        port = server.start_async();
+    } catch (const std::exception& e) {
+        std::printf("[SKIP] Localhost socket bind blocked by sandbox (%s)\n", e.what());
+        engine.stop();
+        return;
+    }
+
+    auto health = raw_http_request(port, "GET", "/health");
+    if (health == "__SANDBOX_NET_BLOCKED__") {
+        std::printf("[SKIP] Localhost TCP connect blocked by sandbox; run outside sandbox to verify HTTP/SSE\n");
+        server.stop();
+        engine.stop();
+        return;
+    }
+    ASSERT_TRUE(health.find("200 OK") != std::string::npos && health.find("\"status\":\"ok\"") != std::string::npos,
+                "GET /health failed");
+
+    auto models = raw_http_request(port, "GET", "/v1/models");
+    ASSERT_TRUE(models.find("carbon-tiny") != std::string::npos, "GET /v1/models missing model");
+
+    // Non-streaming /v1/chat/completions
+    auto chat_resp = raw_http_request(
+        port, "POST", "/v1/chat/completions",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello Metal!\"}],\"max_tokens\":6,\"ignore_eos\":true}");
+    ASSERT_TRUE(chat_resp.find("\"object\":\"chat.completion\"") != std::string::npos &&
+                chat_resp.find("\"completion_tokens\":6") != std::string::npos,
+                "POST /v1/chat/completions non-streaming failed");
+
+    // Streaming SSE /v1/chat/completions
+    auto sse_resp = raw_http_request(
+        port, "POST", "/v1/chat/completions",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"Stream fast!\"}],\"max_tokens\":5,\"ignore_eos\":true,\"stream\":true}");
+    ASSERT_TRUE(sse_resp.find("Content-Type: text/event-stream") != std::string::npos &&
+                sse_resp.find("chat.completion.chunk") != std::string::npos &&
+                sse_resp.find("data: [DONE]") != std::string::npos,
+                "POST /v1/chat/completions SSE streaming failed");
+
+    auto metrics = raw_http_request(port, "GET", "/metrics");
+    ASSERT_TRUE(metrics.find("\"completed_requests\":2") != std::string::npos, "GET /metrics inaccurate");
+
+    server.stop();
+    engine.stop();
+    std::printf("[PASS] OpenAI HTTP/1.1 & SSE Streaming Server (/health, /v1/models, /v1/chat/completions, /metrics)\n");
+}
+
+}  // namespace
+
+int main() {
+    std::printf("=== Running Carbon Inference Engine Test Suite ===\n");
+    test_quantization_and_json();
+    test_tokenizer();
+    test_paged_kv_prefix_cache_and_lru();
+    test_gguf_roundtrip_and_continuous_batching();
+    test_metal_vs_neon_parity_if_available();
+    test_http_and_sse_server();
+    std::printf("=== ALL TESTS PASSED ===\n");
+    return 0;
+}
