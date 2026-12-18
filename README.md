@@ -29,6 +29,31 @@ Here “MLX” describes how the checkpoint stores its weights. Carbon loads the
 
 [See the M3 Pro comparisons with MLX and llama.cpp](BENCHMARKS.md) for measured results and rerun instructions.
 
+## Speed options for chat and serving
+
+For editing or copying text, try the following commands with the same `model` variable as above.
+
+```bash
+build/carbon-chat --draft "$model" "Repeat this text exactly without any introduction: $(cat tests/sample.txt)"
+build/carbon-serve --model "$model" --host 127.0.0.1 --draft-tokens 7 --mixed-prefill 127
+```
+
+- **Prompt lookup** uses recent text from the same request. Carbon checks up to seven proposed tokens in a single causal forward pass and stops accepting at the first mismatch. It runs only for one active greedy request without a repetition penalty. The chat flag `--draft` selects seven. Check `draft_accepted` and `draft_proposed` at `/metrics`. Batched arithmetic can change near-tied logits. A prompt with few matches can run slower.
+- **Concurrent streams** get decode priority by default. The server option `--mixed-prefill 127` limits how many new prompt tokens can share a step with active streams. With one decoder this fills a 128-row batch. Smaller caps can delay the incoming request. Zero uses the full remaining batch.
+- **Long contexts** can use `--kv-q8` in chat or serving. On Metal this saves 43.75% of KV page memory at a fixed token count and adds one layer of temporary storage. With a fixed memory budget Carbon allocates more pages. This lossy mode requires a head dimension divisible by 32 and can change generated text. The default uses FP16 KV.
+- **First-use tuning** with `--tune-tiles` times short quantized projections on Metal and caches the chosen split per shape until exit. It adds warmup time and slowed the M3 Pro test. Use `CARBON_TRACE_TUNING=1` to inspect decisions.
+
+### Warm a fixed prefix across server restarts
+
+```bash
+build/carbon-serve --model "$model" --host 127.0.0.1 \
+  --prefix-file tests/sample.txt --prefix-snapshot build/sample.carbon-kv
+```
+
+Send a raw string to `/v1/completions` starting with the same text. The server warms full 16-token pages before accepting requests. Matching token IDs reuse those pages until eviction. A chat template or a different tokenization at the join may reduce reuse. The first launch creates the snapshot. Subsequent launches validate its SHA-256 checksum against the weights, token IDs, KV layout and stored data before loading. Choose a new snapshot path after changing models or prefixes. Omit `--prefix-snapshot` to warm only in memory.
+
+Only the explicit startup prefix is saved. Keep the file private and use a trusted local directory. The file is unencrypted and the checksum detects corruption without authenticating its origin. Snapshot creation and restoration require a temporary buffer the size of the saved KV data.
+
 ## Architecture Highlights
 
 1. **Custom Metal 3 GPU Kernels (`kernels/kernels.metal`)**

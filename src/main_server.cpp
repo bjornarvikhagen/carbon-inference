@@ -1,3 +1,4 @@
+#include <charconv>
 #include <csignal>
 #include <iostream>
 
@@ -27,6 +28,12 @@ static void print_usage(const char* prog) {
         "  --kv-mb <mb>             Paged KV cache memory pool in MB (default: 2048)\n"
         "  --max-batch-tokens <n>   Max ragged tokens per forward step (default: 512)\n"
         "  --max-seqs <n>           Max concurrent active sequences (default: 64)\n"
+        "  --draft-tokens <0..7>    Verify greedy prompt continuations (default off)\n"
+        "  --mixed-prefill <n>      Cap prefill tokens per step during decode (0 = unlimited)\n"
+        "  --kv-q8                  Store Metal KV pages in signed 8-bit groups\n"
+        "  --tune-tiles             Benchmark Metal short-batch tile splits on first use\n"
+        "  --prefix-file <text>     Warm a fixed raw completion prefix on Metal\n"
+        "  --prefix-snapshot <file> Restore or create a private KV file for that prefix\n"
         "  --no-prefix-cache        Disable cumulative block prefix caching\n"
         "  --export-gguf <out.gguf> Save loaded/synthetic model to GGUF v3 and exit\n"
         "  --threads <n>            CPU worker threads for loader/NEON (default: 8)\n",
@@ -42,6 +49,7 @@ int main(int argc, char** argv) {
     carbon::ServerConfig scfg;
     carbon::EngineConfig ecfg;
     int num_threads = 8;
+    bool kv_q8 = false, tune_tiles = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -51,6 +59,17 @@ int main(int argc, char** argv) {
                 std::exit(1);
             }
             return argv[++i];
+        };
+        auto number = [&] {
+            std::string input = next();
+            uint32_t value = 0;
+            auto end = input.data() + input.size();
+            auto result = std::from_chars(input.data(), end, value);
+            if (result.ec != std::errc{} || result.ptr != end) {
+                std::fprintf(stderr, "Invalid unsigned integer for %s\n", arg.c_str());
+                std::exit(1);
+            }
+            return value;
         };
         if (arg == "--model" || arg == "-m") model_path = next();
         else if (arg == "--synthetic") synthetic_preset = next();
@@ -65,8 +84,14 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "Invalid dtype, use auto, q4 or fp16\n"); return 1; }
         } else if (arg == "--backend") backend_choice = next();
         else if (arg == "--kv-mb") ecfg.kv_cache_budget_mb = static_cast<size_t>(std::stoull(next()));
-        else if (arg == "--max-batch-tokens") ecfg.max_batch_tokens = static_cast<uint32_t>(std::stoul(next()));
-        else if (arg == "--max-seqs") ecfg.max_concurrent_seqs = static_cast<uint32_t>(std::stoul(next()));
+        else if (arg == "--max-batch-tokens") ecfg.max_batch_tokens = number();
+        else if (arg == "--max-seqs") ecfg.max_concurrent_seqs = number();
+        else if (arg == "--draft-tokens") ecfg.draft_tokens = number();
+        else if (arg == "--mixed-prefill") ecfg.mixed_prefill = number();
+        else if (arg == "--kv-q8") kv_q8 = true;
+        else if (arg == "--tune-tiles") tune_tiles = true;
+        else if (arg == "--prefix-file") ecfg.prefix_file = next();
+        else if (arg == "--prefix-snapshot") ecfg.prefix_snapshot = next();
         else if (arg == "--no-prefix-cache") ecfg.enable_prefix_cache = false;
         else if (arg == "--threads") num_threads = std::stoi(next());
         else if (arg == "--help" || arg == "-h") {
@@ -114,11 +139,12 @@ int main(int argc, char** argv) {
 
         std::unique_ptr<carbon::ComputeBackend> backend;
         if (backend_choice == "auto" || backend_choice == "metal") {
-            backend = carbon::create_metal_backend();
+            backend = carbon::create_metal_backend("", kv_q8, tune_tiles);
             if (!backend && backend_choice == "metal") {
                 throw std::runtime_error("Metal GPU device unavailable in current environment");
             }
         }
+        if (!backend && (kv_q8 || tune_tiles)) throw std::runtime_error("KV Q8 and tile tuning require Metal");
         if (!backend) {
             std::fprintf(stderr, "[Carbon] Falling back to multi-threaded ARM NEON backend (%d threads)\n",
                          num_threads);

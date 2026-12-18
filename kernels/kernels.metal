@@ -1100,7 +1100,11 @@ kernel void fused_rope_and_paged_kv_write(
         ? (token_qkv + head_idx * head_dim)
         : (token_qkv + q_dim + kv_h * head_dim);
 
+#ifdef CARBON_KV_Q8
+    int kv_slot = tok_idx; // Compact staging, pack_kv8 scatters to physical pages.
+#else
     int kv_slot = kv_slots[tok_idx];
+#endif
 
     // If this is a K head, also scatter-copy the matching V head directly into paged V cache!
     if (!is_q) {
@@ -1156,6 +1160,41 @@ kernel void fused_rope_and_paged_kv_write(
 // ============================================================================
 // 6. Paged FlashAttention-2 & Split-K FlashDecoding (GQA, Online Softmax)
 // ============================================================================
+// One signed byte per channel and one FP32 scale per 32 channels.
+// The index is in logical FP16 elements, independent of storage format.
+struct KVGroup8 { char4 codes[8]; float scale; };
+
+inline half4 kv_read4(device const half* cache, ulong offset, uint lane) {
+#ifdef CARBON_KV_Q8
+    ulong i = offset/4 + lane;
+    device const KVGroup8& block = reinterpret_cast<device const KVGroup8*>(cache)[i/8];
+    return half4(float4(block.codes[i%8])*block.scale);
+#else
+    return reinterpret_cast<device const half4*>(cache+offset)[lane];
+#endif
+}
+
+#ifdef CARBON_KV_Q8
+kernel void pack_kv8(device const half* keys [[buffer(0)]],
+                     device const half* values [[buffer(1)]],
+                     device const int* slots [[buffer(2)]],
+                     device KVGroup8* packed_k [[buffer(3)]],
+                     device KVGroup8* packed_v [[buffer(4)]],
+                     constant uint& groups [[buffer(5)]],
+                     uint2 group [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    ulong src = (ulong(group.y)*groups + group.x)*32 + lane;
+    ulong dst = ulong(slots[group.y])*groups + group.x;
+    for (uint i=0; i<2; ++i) {
+        float value = float(i ? values[src] : keys[src]);
+        float scale = max(simd_max(abs(value))/127.0f, 1e-20f);
+        device KVGroup8& out = i ? packed_v[dst] : packed_k[dst];
+        if (!lane) out.scale = scale;
+        reinterpret_cast<device char*>(out.codes)[lane] = char(clamp(rint(value/scale), -127.0f, 127.0f));
+    }
+}
+#endif
+
 // Kernel 6A: Ragged Paged Causal FlashAttention (handles arbitrary mix of prefill & decode!)
 // Grid: threadgroups = (num_q_heads, max_q_len_across_seqs, num_seqs),
 //       threads_per_threadgroup = (128, 1, 1) -> 4 simdgroups cooperatively scan KV positions!
@@ -1209,17 +1248,14 @@ kernel void paged_flash_attention_ragged(
         int phys_block = seq_blocks[t >> 4];
         ulong phys_slot = ulong(phys_block * KV_BLOCK_SIZE) + ulong(t & 15u);
 
-        device const half4* k_ptr = reinterpret_cast<device const half4*>(
-            k_cache + phys_slot * kv_dim + kv_head * head_dim);
-        device const half4* v_ptr = reinterpret_cast<device const half4*>(
-            v_cache + phys_slot * kv_dim + kv_head * head_dim);
+        ulong offset = phys_slot * kv_dim + kv_head * head_dim;
 
         float qk = 0.0f;
         if (lane < vec4_dim) {
-            qk += dot(q_reg0, float4(k_ptr[lane]));
+            qk += dot(q_reg0, float4(kv_read4(k_cache, offset, lane)));
         }
         if (lane + 32u < vec4_dim) {
-            qk += dot(q_reg1, float4(k_ptr[lane + 32u]));
+            qk += dot(q_reg1, float4(kv_read4(k_cache, offset, lane + 32u)));
         }
         float score = simd_sum(qk) * scale;
 
@@ -1230,10 +1266,10 @@ kernel void paged_flash_attention_ragged(
         m_i = m_new;
 
         if (lane < vec4_dim) {
-            acc0 = acc0 * alpha + beta * float4(v_ptr[lane]);
+            acc0 = acc0 * alpha + beta * float4(kv_read4(v_cache, offset, lane));
         }
         if (lane + 32u < vec4_dim) {
-            acc1 = acc1 * alpha + beta * float4(v_ptr[lane + 32u]);
+            acc1 = acc1 * alpha + beta * float4(kv_read4(v_cache, offset, lane + 32u));
         }
     }
 
@@ -1355,14 +1391,11 @@ kernel void paged_flash_decoding_splitk(
         int phys_block = seq_blocks[t >> 4];
         ulong phys_slot = ulong(phys_block * KV_BLOCK_SIZE) + ulong(t & 15u);
 
-        device const half4* k_ptr = reinterpret_cast<device const half4*>(
-            k_cache + phys_slot * kv_dim + kv_head * head_dim);
-        device const half4* v_ptr = reinterpret_cast<device const half4*>(
-            v_cache + phys_slot * kv_dim + kv_head * head_dim);
+        ulong offset = phys_slot * kv_dim + kv_head * head_dim;
 
         float qk = 0.0f;
-        if (lane < vec4_dim) qk += dot(q_reg0, float4(k_ptr[lane]));
-        if (lane + 32u < vec4_dim) qk += dot(q_reg1, float4(k_ptr[lane + 32u]));
+        if (lane < vec4_dim) qk += dot(q_reg0, float4(kv_read4(k_cache, offset, lane)));
+        if (lane + 32u < vec4_dim) qk += dot(q_reg1, float4(kv_read4(k_cache, offset, lane + 32u)));
         float score = simd_sum(qk) * scale;
 
         float m_new = max(m_i, score);
@@ -1371,8 +1404,8 @@ kernel void paged_flash_decoding_splitk(
         l_i = l_i * alpha + beta;
         m_i = m_new;
 
-        if (lane < vec4_dim) acc0 = acc0 * alpha + beta * float4(v_ptr[lane]);
-        if (lane + 32u < vec4_dim) acc1 = acc1 * alpha + beta * float4(v_ptr[lane + 32u]);
+        if (lane < vec4_dim) acc0 = acc0 * alpha + beta * float4(kv_read4(v_cache, offset, lane));
+        if (lane + 32u < vec4_dim) acc1 = acc1 * alpha + beta * float4(kv_read4(v_cache, offset, lane + 32u));
     }
 
     threadgroup float shared_m[4];
@@ -1552,9 +1585,8 @@ kernel void paged_flash_prefill_mma(
             uint kr = idx / vec4_dim;
             uint kc4 = idx % vec4_dim;
             if (kr < valid_kv) {
-                device const half4* k_src4 = reinterpret_cast<device const half4*>(
-                    k_cache + (block_slot_base + kr) * kv_dim + kv_head * head_dim);
-                *reinterpret_cast<threadgroup half4*>(&KVs[kr][kc4 << 2]) = k_src4[kc4];
+                ulong offset = (block_slot_base + kr) * kv_dim + kv_head * head_dim;
+                *reinterpret_cast<threadgroup half4*>(&KVs[kr][kc4 << 2]) = kv_read4(k_cache, offset, kc4);
             } else {
                 *reinterpret_cast<threadgroup half4*>(&KVs[kr][kc4 << 2]) = half4(0.0h);
             }
@@ -1619,9 +1651,8 @@ kernel void paged_flash_prefill_mma(
             uint vr = idx / vec4_dim;
             uint vc4 = idx % vec4_dim;
             if (vr < valid_kv) {
-                device const half4* v_src4 = reinterpret_cast<device const half4*>(
-                    v_cache + (block_slot_base + vr) * kv_dim + kv_head * head_dim);
-                *reinterpret_cast<threadgroup half4*>(&KVs[vr][vc4 << 2]) = v_src4[vc4];
+                ulong offset = (block_slot_base + vr) * kv_dim + kv_head * head_dim;
+                *reinterpret_cast<threadgroup half4*>(&KVs[vr][vc4 << 2]) = kv_read4(v_cache, offset, vc4);
             } else {
                 *reinterpret_cast<threadgroup half4*>(&KVs[vr][vc4 << 2]) = half4(0.0h);
             }

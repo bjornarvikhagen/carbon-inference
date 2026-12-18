@@ -32,8 +32,9 @@ InferenceEngine::InferenceEngine(
     }
 
     const auto& mcfg = weights_.config;
-    const size_t bytes_per_kv_block =
-        static_cast<size_t>(mcfg.num_layers) * 2 * KV_BLOCK_SIZE * mcfg.kv_dim() * sizeof(uint16_t);
+    if (!cfg_.max_batch_tokens || !cfg_.max_concurrent_seqs || cfg_.draft_tokens > 7)
+        throw std::invalid_argument("Require positive batch limits and 0..7 draft tokens");
+    const size_t bytes_per_kv_block = backend_->kv_page_bytes(mcfg);
 
     uint32_t num_blocks = cfg_.num_kv_blocks;
     if (num_blocks == 0) {
@@ -51,7 +52,10 @@ InferenceEngine::InferenceEngine(
 
     cfg_.num_kv_blocks = num_blocks;
     kv_manager_ = std::make_unique<PagedKVCacheManager>(num_blocks);
-    backend_->init(weights_, num_blocks, cfg_.max_batch_tokens, cfg_.max_concurrent_seqs);
+    cfg_.max_concurrent_seqs = std::min(cfg_.max_concurrent_seqs, cfg_.max_batch_tokens);
+    const auto rows = std::max(cfg_.max_concurrent_seqs, cfg_.draft_tokens + 1);
+    backend_->init(weights_, num_blocks, cfg_.max_batch_tokens, rows);
+    if (!cfg_.prefix_file.empty() || !cfg_.prefix_snapshot.empty()) prepare_prefix();
 
     batch_token_ids_.reserve(cfg_.max_batch_tokens);
     batch_positions_.reserve(cfg_.max_batch_tokens);
@@ -169,8 +173,8 @@ GenerationResult InferenceEngine::generate_from_tokens(
                 acc.token_ids.push_back(ch.token_id);
                 acc.text += ch.text_delta;
             }
-            if (ch.finished && !promise_set) {
-                acc.finish_reason = ch.finish_reason;
+            if ((ch.finished || !keep_going) && !promise_set) {
+                acc.finish_reason = ch.finished ? ch.finish_reason : "cancelled";
                 acc.completion_tokens = ch.completion_tokens;
                 acc.cached_prefix_tokens = ch.cached_prefix_tokens;
                 acc.ttft_ms = ch.ttft_ms;
@@ -208,6 +212,7 @@ void InferenceEngine::scheduler_loop() {
 }
 
 bool InferenceEngine::step_once() {
+    uint32_t budget = cfg_.max_batch_tokens;
     // 1. Prune cancelled sequences & admit new waiting sequences up to token/KV budget
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -222,17 +227,21 @@ bool InferenceEngine::step_once() {
             }
         }
 
-        // Count tokens already needed by active decode sequences (1 token each)
-        uint32_t reserved_tokens = 0;
-        for (const auto& s : running_seqs_) {
-            if (s->num_computed_tokens >= s->prompt_tokens.size()) {
-                reserved_tokens += 1;
-            }
-        }
+        // Give every decoder a slot before spending the rest on long prompts.
+        auto decoding = [](const auto& s) { return s->num_computed_tokens >= s->prompt_tokens.size(); };
+        auto first_prompt = std::find_if_not(running_seqs_.begin(), running_seqs_.end(), decoding);
+        if (first_prompt != running_seqs_.end())
+            first_prompt = std::stable_partition(first_prompt, running_seqs_.end(), decoding);
+        uint32_t reserved_tokens = uint32_t(first_prompt - running_seqs_.begin());
+        if (reserved_tokens && cfg_.mixed_prefill)
+            budget = reserved_tokens + std::min(cfg_.mixed_prefill, budget - reserved_tokens);
+        for (auto it = first_prompt; it != running_seqs_.end(); ++it)
+            reserved_tokens += std::min(budget - reserved_tokens,
+                uint32_t((*it)->prompt_tokens.size()) - (*it)->num_computed_tokens);
 
         while (running_seqs_.size() < cfg_.max_concurrent_seqs &&
                !waiting_queue_.empty() &&
-               reserved_tokens < cfg_.max_batch_tokens) {
+               reserved_tokens < budget) {
             auto cand = waiting_queue_.front();
             if (cand->cancelled.load(std::memory_order_relaxed)) {
                 active_map_.erase(cand->id);
@@ -246,7 +255,7 @@ bool InferenceEngine::step_once() {
             }
 
             uint32_t rem_prompt = static_cast<uint32_t>(cand->prompt_tokens.size()) - pmatch.matched_tokens;
-            uint32_t chunk = std::min(rem_prompt, cfg_.max_batch_tokens - reserved_tokens);
+            uint32_t chunk = std::min(rem_prompt, budget - reserved_tokens);
             uint32_t needed_len = pmatch.matched_tokens + chunk;
             uint32_t total_blocks_needed = (needed_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
             uint32_t extra_blocks = total_blocks_needed - static_cast<uint32_t>(pmatch.matched_blocks.size());
@@ -301,7 +310,9 @@ bool InferenceEngine::step_once() {
     const uint32_t vocab = weights_.config.vocab_size;
     const uint32_t max_k = std::min(backend_->max_device_top_k(), vocab);
     bool greedy_only = true, need_ids = false;
-    uint32_t remaining_budget = cfg_.max_batch_tokens;
+    uint32_t remaining_budget = budget;
+    uint32_t proposals = 0;
+    bool possible_match = false;
 
     auto get_seq_token_at = [](const SequenceState& s, uint32_t pos) -> int32_t {
         if (pos < s.prompt_tokens.size()) return s.prompt_tokens[pos];
@@ -318,6 +329,33 @@ bool InferenceEngine::step_once() {
                                         remaining_budget)
                              : 1u;
         if (q_len == 0) continue;
+
+        // Verify a continuation of the longest recent matching suffix. Keep
+        // speculative slots inside the current private page, short of sealing it.
+        uint32_t source = 0;
+        const auto pos = seq.num_computed_tokens;
+        const auto& sampling = seq.sampling;
+        if (!is_prefill && cfg_.draft_tokens && running_seqs_.size() == 1 &&
+            sampling.temperature <= 1e-5f && std::fabs(sampling.repetition_penalty - 1) <= 1e-5f) {
+            uint32_t limit = std::min({remaining_budget, cfg_.draft_tokens + 1,
+                uint32_t(KV_BLOCK_SIZE - 1 - pos % KV_BLOCK_SIZE),
+                sampling.max_tokens - uint32_t(seq.generated_tokens.size()),
+                weights_.config.max_seq_len - pos - 1});
+            uint32_t best = 3;
+            for (uint32_t end = pos; end >= 3 && pos - end < 4096 && limit > 1; --end) {
+                uint32_t len = 0;
+                while (len < 12 && len < end &&
+                       get_seq_token_at(seq, end-1-len) == get_seq_token_at(seq, pos-len)) ++len;
+                possible_match |= len >= 3;
+                if (len <= best) continue;
+                best = len;
+                source = end;
+                proposals = std::min(limit - 1, pos + 1 - end);
+                if (len == 12) break;
+            }
+            q_len += proposals;
+            draft_proposed_.fetch_add(proposals, std::memory_order_relaxed);
+        }
 
         uint32_t target_kv_len = seq.num_computed_tokens + q_len;
         uint32_t needed_blocks = (target_kv_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
@@ -348,7 +386,7 @@ bool InferenceEngine::step_once() {
 
         for (uint32_t t = 0; t < q_len; ++t) {
             uint32_t pos = seq.num_computed_tokens + t;
-            int32_t tok = is_prefill ? seq.prompt_tokens[pos] : seq.generated_tokens.back();
+            int32_t tok = get_seq_token_at(seq, is_prefill || !t ? pos : source + t - 1);
             int32_t phys_block = seq.block_table[pos / KV_BLOCK_SIZE];
             int32_t kv_slot = phys_block * KV_BLOCK_SIZE + static_cast<int32_t>(pos % KV_BLOCK_SIZE);
 
@@ -358,7 +396,7 @@ bool InferenceEngine::step_once() {
         }
 
         const uint32_t prev_full_blocks = seq.num_computed_tokens / KV_BLOCK_SIZE;
-        seq.num_computed_tokens += q_len;
+        seq.num_computed_tokens += q_len - proposals;
         const uint32_t new_full_blocks = seq.num_computed_tokens / KV_BLOCK_SIZE;
         remaining_budget -= q_len;
 
@@ -382,14 +420,15 @@ bool InferenceEngine::step_once() {
         SequenceAttnMeta meta;
         meta.q_start = q_start;
         meta.q_len = static_cast<int32_t>(q_len);
-        meta.kv_len = static_cast<int32_t>(seq.num_computed_tokens);
+        meta.kv_len = static_cast<int32_t>(target_kv_len);
         meta.block_table_offset = bt_offset;
         batch_seq_meta_.push_back(meta);
 
         // Emit logits ONLY if prompt prefill is complete (or already decoding)!
         if (seq.num_computed_tokens >= seq.prompt_tokens.size()) {
             uint32_t logit_row = static_cast<uint32_t>(batch_logit_indices_.size());
-            batch_logit_indices_.push_back(q_start + static_cast<int32_t>(q_len) - 1);
+            for (uint32_t j = 0; j <= proposals; ++j)
+                batch_logit_indices_.push_back(q_start + int32_t(q_len - 1 - proposals + j));
             emitting.push_back({&seq, logit_row});
 
             const auto& sp = seq.sampling;
@@ -435,14 +474,30 @@ bool InferenceEngine::step_once() {
     if (greedy_only && emitting.size() == 1 && inp.total_tokens == 1) {
         const auto& seq = *emitting.front().seq;
         inp.stream_id = seq.id;
-        inp.more_decode_steps = seq.generated_tokens.size() + 1 < seq.sampling.max_tokens &&
+        inp.more_decode_steps = !possible_match && seq.generated_tokens.size() + 1 < seq.sampling.max_tokens &&
                                 seq.num_computed_tokens + 1 < weights_.config.max_seq_len;
     }
     backend_->forward(inp, need_ids ? batch_output_ids_.data() : nullptr);
     const double step_t1 = now_ms();
 
     // 4. Sample Tokens & Stream SSE Chunks
-    const uint32_t emitted_count = static_cast<uint32_t>(emitting.size());
+    uint32_t emitted_count = 0;
+    for (const auto& em : emitting) {
+        SequenceState& seq = *em.seq;
+        const int32_t next_tok = batch_sampling_[em.logit_row].k != 0
+                                     ? batch_output_ids_[em.logit_row]
+                                     : sample_token(seq, em.logit_row);
+
+        emit_token(seq, next_tok, step_t1);
+        ++emitted_count;
+        for (uint32_t j = 1; j <= proposals && !seq.finished && !seq.cancelled.load(); ++j) {
+            if (seq.generated_tokens.back() != batch_token_ids_[j]) break;
+            ++seq.num_computed_tokens;
+            draft_accepted_.fetch_add(1, std::memory_order_relaxed);
+            emit_token(seq, batch_output_ids_[j], step_t1);
+            ++emitted_count;
+        }
+    }
     if (emitted_count > 0) {
         total_generated_tokens_.fetch_add(emitted_count, std::memory_order_relaxed);
         engine_active_decode_ms_ += (step_t1 - step_t0);
@@ -453,75 +508,6 @@ bool InferenceEngine::step_once() {
                                     std::memory_order_relaxed);
             recent_window_start_ms_ = step_t1;
             recent_window_tokens_ = 0;
-        }
-    }
-
-    for (const auto& em : emitting) {
-        SequenceState& seq = *em.seq;
-        const int32_t next_tok = batch_sampling_[em.logit_row].k != 0
-                                     ? batch_output_ids_[em.logit_row]
-                                     : sample_token(seq, em.logit_row);
-
-        if (seq.first_token_ms == 0.0) {
-            seq.first_token_ms = step_t1;
-        }
-        const double ttft = seq.first_token_ms - seq.enqueue_ms;
-
-        const bool hit_eos = (!seq.sampling.ignore_eos) && tokenizer_.is_stop_token(next_tok);
-        if (hit_eos) {
-            seq.finished = true;
-            completed_requests_.fetch_add(1, std::memory_order_relaxed);
-            if (seq.callback) {
-                StreamChunk ch;
-                ch.token_id = -1;
-                ch.finished = true;
-                ch.finish_reason = "stop";
-                ch.prompt_tokens = static_cast<uint32_t>(seq.prompt_tokens.size());
-                ch.completion_tokens = static_cast<uint32_t>(seq.generated_tokens.size());
-                ch.cached_prefix_tokens = seq.cached_prefix_tokens;
-                ch.ttft_ms = ttft;
-                seq.callback(ch);
-            }
-            continue;
-        }
-
-        seq.generated_tokens.push_back(next_tok);
-        std::string delta = tokenizer_.decode_token(next_tok);
-        seq.full_decoded_text += delta;
-
-        bool hit_stop_str = false;
-        for (const auto& sstr : seq.sampling.stop_strings) {
-            if (!sstr.empty() && seq.full_decoded_text.size() >= sstr.size()) {
-                if (seq.full_decoded_text.find(sstr, seq.full_decoded_text.size() - sstr.size() - delta.size()) !=
-                    std::string::npos) {
-                    hit_stop_str = true;
-                    break;
-                }
-            }
-        }
-
-        const bool hit_len = (seq.generated_tokens.size() >= seq.sampling.max_tokens) ||
-                             (seq.num_computed_tokens + 1 >= weights_.config.max_seq_len);
-
-        StreamChunk ch;
-        ch.token_id = next_tok;
-        ch.text_delta = std::move(delta);
-        ch.prompt_tokens = static_cast<uint32_t>(seq.prompt_tokens.size());
-        ch.completion_tokens = static_cast<uint32_t>(seq.generated_tokens.size());
-        ch.cached_prefix_tokens = seq.cached_prefix_tokens;
-        ch.ttft_ms = ttft;
-
-        if (hit_stop_str || hit_len) {
-            ch.finished = true;
-            ch.finish_reason = hit_stop_str ? "stop" : "length";
-            seq.finished = true;
-            completed_requests_.fetch_add(1, std::memory_order_relaxed);
-        }
-
-        if (seq.callback) {
-            if (!seq.callback(ch)) {
-                seq.cancelled.store(true, std::memory_order_relaxed);
-            }
         }
     }
 
@@ -541,6 +527,69 @@ bool InferenceEngine::step_once() {
     }
 
     return true;
+}
+
+void InferenceEngine::emit_token(SequenceState& seq, int32_t next_tok, double time_ms) {
+    if (seq.first_token_ms == 0.0) {
+        seq.first_token_ms = time_ms;
+    }
+    const double ttft = seq.first_token_ms - seq.enqueue_ms;
+
+    const bool hit_eos = (!seq.sampling.ignore_eos) && tokenizer_.is_stop_token(next_tok);
+    if (hit_eos) {
+        seq.finished = true;
+        completed_requests_.fetch_add(1, std::memory_order_relaxed);
+        if (seq.callback) {
+            StreamChunk ch;
+            ch.token_id = -1;
+            ch.finished = true;
+            ch.finish_reason = "stop";
+            ch.prompt_tokens = static_cast<uint32_t>(seq.prompt_tokens.size());
+            ch.completion_tokens = static_cast<uint32_t>(seq.generated_tokens.size());
+            ch.cached_prefix_tokens = seq.cached_prefix_tokens;
+            ch.ttft_ms = ttft;
+            seq.callback(ch);
+        }
+        return;
+    }
+
+    seq.generated_tokens.push_back(next_tok);
+    std::string delta = tokenizer_.decode_token(next_tok);
+    bool hit_stop_str = false;
+    const auto previous_size = seq.full_decoded_text.size();
+    if (!seq.sampling.stop_strings.empty()) seq.full_decoded_text += delta;
+    for (const auto& stop : seq.sampling.stop_strings) {
+        if (stop.empty()) continue;
+        const auto start = previous_size > stop.size() ? previous_size - stop.size() : 0;
+        if (seq.full_decoded_text.find(stop, start) != std::string::npos) {
+            hit_stop_str = true;
+            break;
+        }
+    }
+
+    const bool hit_len = (seq.generated_tokens.size() >= seq.sampling.max_tokens) ||
+                         (seq.num_computed_tokens + 1 >= weights_.config.max_seq_len);
+
+    StreamChunk ch;
+    ch.token_id = next_tok;
+    ch.text_delta = std::move(delta);
+    ch.prompt_tokens = static_cast<uint32_t>(seq.prompt_tokens.size());
+    ch.completion_tokens = static_cast<uint32_t>(seq.generated_tokens.size());
+    ch.cached_prefix_tokens = seq.cached_prefix_tokens;
+    ch.ttft_ms = ttft;
+
+    if (hit_stop_str || hit_len) {
+        ch.finished = true;
+        ch.finish_reason = hit_stop_str ? "stop" : "length";
+        seq.finished = true;
+        completed_requests_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if (seq.callback) {
+        if (!seq.callback(ch)) {
+            seq.cancelled.store(true, std::memory_order_relaxed);
+        }
+    }
 }
 
 int32_t InferenceEngine::sample_token(SequenceState& seq, uint32_t logit_row_idx) {
@@ -656,7 +705,10 @@ EngineMetrics InferenceEngine::metrics() const {
     m.completed_requests = completed_requests_.load(std::memory_order_relaxed);
     m.total_prompt_tokens = total_prompt_tokens_.load(std::memory_order_relaxed);
     m.total_generated_tokens = total_generated_tokens_.load(std::memory_order_relaxed);
+    m.draft_proposed = draft_proposed_.load();
+    m.draft_accepted = draft_accepted_.load();
     m.prefix_cached_tokens = kv_manager_->prefix_hit_tokens();
+    m.kv_cache_mb = backend_->kv_cache_bytes() / 1048576.0;
     m.kv_total_blocks = kv_manager_->total_blocks();
     m.kv_used_blocks = kv_manager_->active_pinned_blocks();
 

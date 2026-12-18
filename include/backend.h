@@ -90,12 +90,20 @@ public:
     virtual const uint16_t* logits_fp16_ptr() const { return nullptr; }
     virtual void read_logits_row_fp32(uint32_t logit_row_idx, float* dst_vocab) const = 0;
 
+    virtual size_t kv_page_bytes(const ModelConfig& cfg) const {
+        return size_t(cfg.num_layers) * 2 * KV_BLOCK_SIZE * cfg.kv_dim() * sizeof(uint16_t);
+    }
+    // Startup only, contiguous physical pages starting at zero.
+    virtual void transfer_prefix(uint32_t pages, AlignedBuffer& data, bool restore) {
+        throw std::runtime_error("Prefix snapshots require Metal");
+    }
     virtual size_t kv_cache_bytes() const = 0;
 };
 
 // Factory functions
 // Returns nullptr if Metal GPU is unavailable (e.g., headless sandboxed environment without IOKit)
-std::unique_ptr<ComputeBackend> create_metal_backend(const std::string& metallib_or_shader_dir = "");
+std::unique_ptr<ComputeBackend> create_metal_backend(const std::string& metallib_or_shader_dir = "",
+                                                     bool kv_q8 = false, bool tune_tiles = false);
 std::unique_ptr<ComputeBackend> create_neon_backend(int num_threads = 8);
 
 }  // namespace carbon

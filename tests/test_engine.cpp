@@ -430,6 +430,127 @@ static void test_mixed_sampling(std::unique_ptr<carbon::ComputeBackend> metal) {
     std::printf("[PASS] Seeded mixed greedy, temperature, top-k and CPU fallback sampling\n");
 }
 
+void test_prompt_lookup_and_scheduling() {
+    using namespace carbon;
+    ModelWeights w;
+    Tokenizer tok;
+    ModelLoader::build_synthetic_model("tiny", w, tok, WeightDType::FP16, 58);
+    // Force tied logits. Greedy NEON emits 0, including after a rejected draft.
+    std::memset(w.final_norm.ptr, 0, w.final_norm.size_bytes);
+    EngineConfig cfg;
+    cfg.draft_tokens = 7;
+    cfg.mixed_prefill = 2;
+    cfg.num_kv_blocks = 16;
+    cfg.max_batch_tokens = 16;
+    cfg.max_concurrent_seqs = 2;
+    InferenceEngine engine(std::move(w), std::move(tok), create_neon_backend(2), cfg);
+    SamplingParams sp;
+    sp.max_tokens = 38;
+    sp.ignore_eos = true;
+    const std::vector<int32_t> prompt{0,0,0,0,0,7,8,0,0,0,0};
+    int calls = 0;
+    engine.submit_request(prompt, sp, [&](const StreamChunk& ch) {
+        ASSERT_TRUE(ch.token_id == 0, "Rejected draft escaped");
+        ++calls;
+        ASSERT_TRUE(ch.finished == (calls == 38), "Draft generation limit");
+        return true;
+    });
+    int steps = 0;
+    while (engine.step_once()) ++steps;
+    auto m = engine.metrics();
+    ASSERT_TRUE(calls == 38 && steps < calls && m.total_generated_tokens == 38, "Prompt lookup acceleration");
+    ASSERT_TRUE(m.draft_proposed > m.draft_accepted && m.draft_accepted > 0, "Draft acceptance and rejection");
+    ASSERT_TRUE(!m.kv_used_blocks, "Leaked draft pages");
+
+    calls = 0;
+    engine.submit_request(std::vector<int32_t>(5, 0), sp, [&](const StreamChunk&) { return ++calls < 3; });
+    while (engine.step_once()) {}
+    ASSERT_TRUE(calls == 3 && !engine.metrics().kv_used_blocks, "Cancellation during verification");
+    calls = 0;
+    sp.stop_strings = {"<unk><unk><unk>"};
+    engine.submit_request(std::vector<int32_t>(5, 0), sp, [&](const StreamChunk& ch) {
+        ++calls;
+        if (ch.finished) ASSERT_TRUE(ch.finish_reason == "stop", "Missed stop string");
+        return true;
+    });
+    while (engine.step_once()) {}
+    ASSERT_TRUE(calls == 3, "Emitted past a stop string in a draft");
+    sp.stop_strings.clear();
+    auto proposed = engine.metrics().draft_proposed;
+    sp.repetition_penalty = 1.2f;
+    sp.max_tokens = 5;
+    engine.submit_request(prompt, sp, nullptr);
+    while (engine.step_once()) {}
+    ASSERT_TRUE(engine.metrics().draft_proposed == proposed, "Penalty must disable drafting");
+
+    // The first request streams throughout a competing 10-token prefill.
+    sp.repetition_penalty = 1;
+    int first = 0, second = 0;
+    engine.submit_request({7}, sp, [&](const StreamChunk&) { ++first; return true; });
+    engine.step_once();
+    engine.submit_request(std::vector<int32_t>(10, 9), sp, [&](const StreamChunk&) { ++second; return true; });
+    for (int i = 2; i <= 5; ++i) {
+        engine.step_once();
+        ASSERT_TRUE(first == i && second == 0, "Mixed prefill exceeded budget or stalled decode");
+    }
+    while (engine.step_once()) {}
+    ASSERT_TRUE(second == 5, "Competing prompt did not finish");
+    auto cancelled = engine.generate_from_tokens(std::vector<int32_t>(5, 0), sp,
+        [](const StreamChunk& ch) { return ch.completion_tokens < 3; });
+    ASSERT_TRUE(cancelled.finish_reason == "cancelled" && cancelled.completion_tokens == 3,
+                "Synchronous stream cancellation");
+    engine.stop();
+    std::printf("[PASS] Draft verification, cancellation, page boundaries and mixed scheduling\n");
+}
+
+void test_prefix_snapshot() {
+    using namespace carbon;
+    char dir[] = "/tmp/carbon-prefix-XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir), "Prefix temp directory");
+    EngineConfig cfg;
+    cfg.num_kv_blocks = 16;
+    cfg.max_batch_tokens = 13;
+    cfg.prefix_file = std::string(dir) + "/prefix";
+    cfg.prefix_snapshot = std::string(dir) + "/test.carbon-kv";
+    std::string prompt(48, 'x');
+    std::ofstream(cfg.prefix_file) << prompt;
+    auto run = [&](int seed, bool q8) {
+        ModelWeights w;
+        Tokenizer tok;
+        ModelLoader::build_synthetic_model("tiny", w, tok, WeightDType::FP16, seed);
+        InferenceEngine eng(std::move(w), std::move(tok), create_metal_backend("", q8), cfg);
+        SamplingParams sp;
+        sp.max_tokens = 5;
+        sp.ignore_eos = true;
+        auto r = eng.generate(prompt + "y", sp);
+        ASSERT_TRUE(r.cached_prefix_tokens == 48, "Snapshot prefix miss");
+        return r.token_ids;
+    };
+    for (bool q8 : {false, true}) {
+        auto ids = run(11, q8);
+        ASSERT_TRUE(ids == run(11, q8), "Restored prefix changed generation");
+        auto rejected = [&](int seed) {
+            try { run(seed, q8); }
+            catch (const std::runtime_error& e) {
+                return std::string(e.what()).find("Invalid prefix snapshot") != std::string::npos;
+            }
+            return false;
+        };
+        ASSERT_TRUE(rejected(12), "Accepted snapshot from different model");
+        std::fstream file(cfg.prefix_snapshot, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(-1, std::ios::end);
+        int byte = file.get();
+        file.seekp(-1, std::ios::end);
+        file.put(char(byte ^ 1));
+        file.close();
+        ASSERT_TRUE(rejected(11), "Accepted malformed snapshot");
+        std::filesystem::remove(cfg.prefix_snapshot);
+    }
+    std::filesystem::remove(cfg.prefix_file);
+    std::filesystem::remove(dir);
+    std::printf("[PASS] FP16 and Q8 prefix snapshots, stale model and invalid payload rejection\n");
+}
+
 void test_metal_vs_neon_parity_if_available() {
     auto metal = carbon::create_metal_backend();
     if (!metal) {
@@ -472,10 +593,24 @@ void test_metal_vs_neon_parity_if_available() {
         }
 
         auto m_back = carbon::create_metal_backend();
+        auto q8 = carbon::create_metal_backend("", true, true);
+        q8->init(w, 64, 256, 16);
         auto n_back = carbon::create_neon_backend(4);
         m_back->init(w, 64, 256, 16);
         n_back->init(w, 64, 256, 16);
 
+        ASSERT_TRUE(q8->kv_cache_bytes()*16 == m_back->kv_cache_bytes()*9, "Q8 KV footprint");
+        auto check_q8 = [&](const carbon::RaggedBatchInput& batch) {
+            std::vector<int32_t> ids(batch.num_logit_tokens);
+            q8->forward(batch, ids.data());
+            std::vector<float> ref(w.config.vocab_size), got(w.config.vocab_size);
+            for (uint32_t row = 0; row < ids.size(); ++row) {
+                m_back->read_logits_row_fp32(row, ref.data());
+                q8->read_logits_row_fp32(row, got.data());
+                for (size_t i = 0; i < got.size(); ++i)
+                    ASSERT_TRUE(std::fabs(ref[i] - got[i]) < 0.1f, "Q8 KV logit parity");
+            }
+        };
         // Step A: Prefill M = 159 tokens (tests simdgroup_matrix GEMM with non-multiple-of-32 M=159!)
         std::vector<int32_t> toks(159), pos(159), slots(159), btable(11);
         for (int b = 0; b < 11; ++b) btable[static_cast<size_t>(b)] = b * 2; // Non-contiguous paged blocks!
@@ -503,6 +638,7 @@ void test_metal_vs_neon_parity_if_available() {
 
         m_back->forward(inp, &g_metal);
         n_back->forward(inp, &g_neon);
+        check_q8(inp);
 
         std::vector<float> lm(w.config.vocab_size), ln(w.config.vocab_size);
         m_back->read_logits_row_fp32(0, lm.data());
@@ -522,6 +658,7 @@ void test_metal_vs_neon_parity_if_available() {
                 logit_idx = len - 1;
                 m_back->forward(inp, &g_metal);
                 n_back->forward(inp, &g_neon);
+                check_q8(inp);
                 m_back->read_logits_row_fp32(0, lm.data());
                 n_back->read_logits_row_fp32(0, ln.data());
                 for (uint32_t v = 0; v < w.config.vocab_size; ++v)
@@ -545,6 +682,7 @@ void test_metal_vs_neon_parity_if_available() {
 
         m_back->forward(inp, &g_metal);
         n_back->forward(inp, &g_neon);
+        check_q8(inp);
         m_back->read_logits_row_fp32(0, lm.data());
         n_back->read_logits_row_fp32(0, ln.data());
 
@@ -602,6 +740,7 @@ void test_metal_vs_neon_parity_if_available() {
 
         m_back->forward(inp, bg_m);
         n_back->forward(inp, bg_n);
+        check_q8(inp);
         for (int s = 0; s < 4; ++s) {
             m_back->read_logits_row_fp32(s, lm.data());
             n_back->read_logits_row_fp32(s, ln.data());
@@ -647,6 +786,7 @@ void test_metal_vs_neon_parity_if_available() {
                     max_diff_prefill, max_diff_decode);
     }
     test_mixed_sampling(std::move(metal));
+    test_prefix_snapshot();
 }
 
 void test_http_and_sse_server() {
@@ -722,6 +862,7 @@ int main() {
     test_tokenizer();
     test_paged_kv_prefix_cache_and_lru();
     test_gguf_roundtrip_and_continuous_batching();
+    test_prompt_lookup_and_scheduling();
     test_metal_vs_neon_parity_if_available();
     test_http_and_sse_server();
     std::printf("=== ALL TESTS PASSED ===\n");

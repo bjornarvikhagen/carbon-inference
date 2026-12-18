@@ -59,8 +59,8 @@ id<MTLBuffer> wrap_aligned_nocopy(id<MTLDevice> dev, const AlignedBuffer& buf) {
 
 class MetalBackend final : public ComputeBackend {
 public:
-    MetalBackend(id<MTLDevice> device, id<MTLLibrary> library)
-        : device_(device), library_(library) {
+    MetalBackend(id<MTLDevice> device, id<MTLLibrary> library, bool kv_q8, bool tune_tiles)
+        : device_(device), library_(library), kv_q8_(kv_q8), tune_tiles_(tune_tiles) {
         queue_ = [device_ newCommandQueue];
         if (!queue_) {
             throw std::runtime_error("Failed to create Metal command queue");
@@ -128,11 +128,18 @@ public:
 
         // Per-layer zero-copy weights + private GPU Paged KV Cache allocation
         layers_.resize(cfg_.num_layers);
-        const size_t kv_layer_bytes =
-            static_cast<size_t>(num_kv_blocks) * KV_BLOCK_SIZE * cfg_.kv_dim() * sizeof(uint16_t);
+        if (kv_q8_) {
+            if (cfg_.head_dim % 32) throw std::runtime_error("Q8 KV requires a multiple of 32 channels per head");
+            size_t bytes = size_t(max_batch_tokens) * cfg_.kv_dim() * sizeof(uint16_t);
+            stage_k_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            stage_v_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            if (!stage_k_ || !stage_v_) throw std::runtime_error("Cannot allocate Q8 KV staging");
+        }
+        const size_t kv_layer_bytes = kv_page_bytes(cfg_) * num_kv_blocks / (2 * cfg_.num_layers);
         kv_total_bytes_ = 0;
 
         choices_.clear();
+        tile_choices_.clear();
 
         for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
             const auto& src = weights.layers[l];
@@ -445,8 +452,8 @@ private:
                 [enc setBuffer:(cfg_.has_qk_norm ? lw.q_norm : dummy_buf_) offset:0 atIndex:4];
                 [enc setBuffer:(cfg_.has_qk_norm ? lw.k_norm : dummy_buf_) offset:0 atIndex:5];
                 [enc setBuffer:act_q_ offset:0 atIndex:6];
-                [enc setBuffer:lw.k_cache offset:0 atIndex:7];
-                [enc setBuffer:lw.v_cache offset:0 atIndex:8];
+                [enc setBuffer:(kv_q8_ ? stage_k_ : lw.k_cache) offset:0 atIndex:7];
+                [enc setBuffer:(kv_q8_ ? stage_v_ : lw.v_cache) offset:0 atIndex:8];
                 [enc setBytes:&cfg_.num_q_heads length:sizeof(uint32_t) atIndex:9];
                 [enc setBytes:&cfg_.num_kv_heads length:sizeof(uint32_t) atIndex:10];
                 [enc setBytes:&cfg_.head_dim length:sizeof(uint32_t) atIndex:11];
@@ -456,6 +463,20 @@ private:
                 [enc setBytes:&eps length:sizeof(float) atIndex:13];
                 [enc dispatchThreadgroups:MTLSizeMake((total_qk_heads + 3) / 4, M, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                if (kv_q8_) {
+                    uint32_t groups = cfg_.kv_dim() / 32;
+                    [enc setComputePipelineState:pso_pack_];
+                    [enc setBuffer:stage_k_ offset:0 atIndex:0];
+                    [enc setBuffer:stage_v_ offset:0 atIndex:1];
+                    if (feedback) [enc setBytes:input.kv_slots length:sizeof(int32_t) atIndex:2];
+                    else [enc setBuffer:buf_kv_slots_ offset:0 atIndex:2];
+                    [enc setBuffer:lw.k_cache offset:0 atIndex:3];
+                    [enc setBuffer:lw.v_cache offset:0 atIndex:4];
+                    [enc setBytes:&groups length:sizeof(groups) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(groups, M, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
 
                 // 2d. Paged FlashAttention / Split-K FlashDecoding
                 if (use_splitk_decode && num_splits > 1) {
@@ -488,7 +509,7 @@ private:
                     [enc dispatchThreadgroups:MTLSizeMake(cfg_.num_q_heads, input.num_seqs, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 } else if (max_q_len >= 8 && cfg_.head_dim <= 128 && (cfg_.head_dim % 8 == 0)) {
-                    [enc setComputePipelineState:(register_tiles_ && cfg_.head_dim == 128 ? pso_flash_128_ : pso_flash_prefill_mma_)];
+                    [enc setComputePipelineState:(!kv_q8_ && register_tiles_ && cfg_.head_dim == 128 ? pso_flash_128_ : pso_flash_prefill_mma_)];
                     [enc setBuffer:act_q_ offset:0 atIndex:0];
                     [enc setBuffer:lw.k_cache offset:0 atIndex:1];
                     [enc setBuffer:lw.v_cache offset:0 atIndex:2];
@@ -605,6 +626,39 @@ public:
         }
     }
 
+    size_t kv_page_bytes(const ModelConfig& cfg) const override {
+        const size_t bytes = ComputeBackend::kv_page_bytes(cfg);
+        return kv_q8_ ? bytes / 64 * 36 : bytes;
+    }
+
+    void transfer_prefix(uint32_t pages, AlignedBuffer& data, bool restore) override {
+        @autoreleasepool {
+            drain_pending();
+            const auto bytes = kv_page_bytes(cfg_) * pages;
+            if (!pages || pages > num_kv_blocks_ || bytes > data.size_bytes)
+                throw std::runtime_error("Invalid KV transfer size");
+            auto shared = [device_ newBufferWithBytesNoCopy:data.ptr length:data.size_bytes
+                                                   options:MTLResourceStorageModeShared deallocator:nil];
+            if (!shared) throw std::runtime_error("Cannot allocate prefix transfer buffer");
+            auto cmd = [queue_ commandBuffer];
+            auto blit = [cmd blitCommandEncoder];
+            const auto length = bytes / (2 * cfg_.num_layers);
+            size_t offset = 0;
+            for (auto& layer : layers_) {
+                for (auto cache : {layer.k_cache, layer.v_cache}) {
+                    if (restore)
+                        [blit copyFromBuffer:shared sourceOffset:offset toBuffer:cache destinationOffset:0 size:length];
+                    else
+                        [blit copyFromBuffer:cache sourceOffset:0 toBuffer:shared destinationOffset:offset size:length];
+                    offset += length;
+                }
+            }
+            [blit endEncoding];
+            [cmd commit];
+            wait_for(cmd);
+        }
+    }
+
     size_t kv_cache_bytes() const override { return kv_total_bytes_; }
 
 private:
@@ -614,6 +668,9 @@ private:
 
     // Compiled Pipeline States
     id<MTLComputePipelineState> pso_emb_fp16_ = nil;
+    const bool kv_q8_, tune_tiles_;
+    id<MTLBuffer> stage_k_ = nil, stage_v_ = nil;
+    id<MTLComputePipelineState> pso_pack_ = nil;
     bool register_tiles_ = false;
     id<MTLComputePipelineState> pso_affine_embedding_ = nil;
     id<MTLComputePipelineState> tile_pipelines_[3][2][5][3] = {};
@@ -740,6 +797,7 @@ private:
         pso_fp16_gemm_ = make_pso("fp16_gemm_simdgroup");
         pso_fp16_swiglu_gemm_ = make_pso("fp16_gemm_fused_gate_up_swiglu");
 
+        if (kv_q8_) pso_pack_ = make_pso("pack_kv8");
         pso_rope_kv_ = make_pso("fused_rope_and_paged_kv_write");
         pso_flash_ragged_ = make_pso("paged_flash_attention_ragged");
         pso_flash_prefill_mma_ = make_pso("paged_flash_prefill_mma");
@@ -774,6 +832,7 @@ private:
                                              "k_single", "k_paired", "g32_gemv", "g32_gemm16"};
     using ShapeKey = std::tuple<WeightDType, bool, uint32_t, uint32_t, uint32_t>;
     std::map<ShapeKey, Kernel> choices_;
+    std::map<ShapeKey, unsigned> tile_choices_;
     id<MTLComputePipelineState> k_pipelines_[3][2][6] = {};
 
     id<MTLComputePipelineState> k_pipeline(WeightDType dtype, bool fused, Kernel variant) {
@@ -805,28 +864,65 @@ private:
             // Short batches split the reduction across SIMD groups to expose
             // parallelism. Large vocabulary projections have enough rows already.
             unsigned mode = v < 2 && N < 65536 ? (M == 1 ? 1 : 2) : 0;
-            uint32_t parts = 1u << mode;
-            unsigned format_index = !native_k ? 0 : dtype == WeightDType::Q4_K ? 1 : 2;
-            auto& p = tile_pipelines_[format_index][fused][v][mode];
-            if (!p) {
-                auto constants = [MTLFunctionConstantValues new];
-                [constants setConstantValue:&fused type:MTLDataTypeBool atIndex:1];
-                [constants setConstantValue:&parts type:MTLDataTypeUInt atIndex:2];
-                uint32_t format = uint32_t(dtype);
-                if (v != 0) [constants setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
-                p = make_pso(names[v], constants);
+            auto launch = [&](id<MTLComputeCommandEncoder> e, unsigned mode,
+                              id<MTLBuffer> input, id<MTLBuffer> output) {
+                uint32_t parts = 1u << mode;
+                unsigned format_index = !native_k ? 0 : dtype == WeightDType::Q4_K ? 1 : 2;
+                auto& p = tile_pipelines_[format_index][fused][v][mode];
+                if (!p) {
+                    auto constants = [MTLFunctionConstantValues new];
+                    [constants setConstantValue:&fused type:MTLDataTypeBool atIndex:1];
+                    [constants setConstantValue:&parts type:MTLDataTypeUInt atIndex:2];
+                    uint32_t format = uint32_t(dtype);
+                    if (v != 0) [constants setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
+                    p = make_pso(names[v], constants);
+                }
+                uint32_t shape[] = {M, N, K, (bias ? 1u : 0u) | (residual ? 2u : 0u)};
+                [e setComputePipelineState:p];
+                [e setBuffer:input offset:0 atIndex:0];
+                [e setBuffer:w offset:0 atIndex:1];
+                [e setBuffer:(bias ?: dummy_buf_) offset:0 atIndex:2];
+                [e setBuffer:(residual ? (e == enc ? residual : output) : dummy_buf_) offset:0 atIndex:3];
+                [e setBuffer:output offset:0 atIndex:4];
+                [e setBytes:shape length:sizeof(shape) atIndex:5];
+                [e setBuffer:(scales ?: dummy_buf_) offset:0 atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(parts == 1 ? (N + 31) / 32 : N / 8, (M + bm - 1) / bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(parts == 1 ? 128 : 32 * parts, 1, 1)];
+            };
+            if (tune_tiles_ && v < 2 && N % 8 == 0) {
+                ShapeKey key{dtype, fused, M, N, K};
+                auto it = tile_choices_.find(key);
+                if (it == tile_choices_.end()) {
+                    @autoreleasepool {
+                        auto input = [device_ newBufferWithLength:size_t(M)*K*2 options:MTLResourceStorageModeShared];
+                        auto output = [device_ newBufferWithLength:size_t(M)*N*2 options:MTLResourceStorageModeShared];
+                        if (!input || !output) throw std::runtime_error("Cannot allocate tile tuning scratch");
+                        // Rotate candidates to avoid always timing the same cold kernel first.
+                        double times[3][3];
+                        for (unsigned r = 0; r < 3; ++r) {
+                            for (unsigned j = 0; j < 3; ++j) {
+                                unsigned i = (r + j) % 3;
+                                auto cmd = [queue_ commandBuffer];
+                                auto probe = [cmd computeCommandEncoder];
+                                for (int step = 0; step < 4; ++step) launch(probe, i, input, output);
+                                [probe endEncoding];
+                                [cmd commit];
+                                wait_for(cmd);
+                                times[i][r] = cmd.GPUEndTime - cmd.GPUStartTime;
+                            }
+                        }
+                        for (auto& t : times) std::sort(t, t + 3);
+                        for (unsigned i = 0; i < 3; ++i)
+                            if (times[i][1] > 0 && times[i][1] < 0.97 * times[mode][1]) mode = i;
+                        it = tile_choices_.emplace(key, mode).first;
+                        if (std::getenv("CARBON_TRACE_TUNING"))
+                            std::fprintf(stderr, "[tile] %s %s M=%u N=%u K=%u parts=%u\n",
+                                weight_dtype_name(dtype), fused ? "swiglu" : "linear", M, N, K, 1u << mode);
+                    }
+                }
+                mode = it->second;
             }
-            uint32_t shape[] = {M, N, K, (bias ? 1u : 0u) | (residual ? 2u : 0u)};
-            [enc setComputePipelineState:p];
-            [enc setBuffer:x offset:0 atIndex:0];
-            [enc setBuffer:w offset:0 atIndex:1];
-            [enc setBuffer:(bias ?: dummy_buf_) offset:0 atIndex:2];
-            [enc setBuffer:(residual ?: dummy_buf_) offset:0 atIndex:3];
-            [enc setBuffer:y offset:0 atIndex:4];
-            [enc setBytes:shape length:sizeof(shape) atIndex:5];
-            [enc setBuffer:(scales ?: dummy_buf_) offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(parts == 1 ? (N + 31) / 32 : N / 8, (M + bm - 1) / bm, 1)
-                threadsPerThreadgroup:MTLSizeMake(parts == 1 ? 128 : 32 * parts, 1, 1)];
+            launch(enc, mode, x, y);
             return;
         }
         auto dispatch = [&](id<MTLComputeCommandEncoder> e, Kernel variant, id<MTLBuffer> input,
@@ -1003,7 +1099,8 @@ private:
     }
 };
 
-std::unique_ptr<ComputeBackend> create_metal_backend(const std::string& metallib_or_shader_path) {
+std::unique_ptr<ComputeBackend> create_metal_backend(const std::string& metallib_or_shader_path,
+                                                     bool kv_q8, bool tune_tiles) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
@@ -1016,6 +1113,7 @@ std::unique_ptr<ComputeBackend> create_metal_backend(const std::string& metallib
         if (!metallib_or_shader_path.empty() &&
             metallib_or_shader_path.size() > 9 &&
             metallib_or_shader_path.substr(metallib_or_shader_path.size() - 9) == ".metallib") {
+            if (kv_q8) throw std::invalid_argument("Q8 KV requires Metal source");
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_or_shader_path.c_str()]];
             lib = [dev newLibraryWithURL:url error:&err];
         }
@@ -1045,6 +1143,7 @@ std::unique_ptr<ComputeBackend> create_metal_backend(const std::string& metallib
 #pragma clang diagnostic pop
             }
 
+            if (kv_q8) shader_src.insert(0, "#define CARBON_KV_Q8 1\n");
             NSString* ns_src = [NSString stringWithUTF8String:shader_src.c_str()];
             lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
             if (!lib) {
@@ -1053,7 +1152,7 @@ std::unique_ptr<ComputeBackend> create_metal_backend(const std::string& metallib
             }
         }
 
-        return std::make_unique<MetalBackend>(dev, lib);
+        return std::make_unique<MetalBackend>(dev, lib, kv_q8, tune_tiles);
     }
 }
 

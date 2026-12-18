@@ -350,10 +350,13 @@ void HttpServer::handle_client(int client_fd) {
                << ",\"queued_requests\":" << m.queued_requests
                << ",\"total_prompt_tokens\":" << m.total_prompt_tokens
                << ",\"total_generated_tokens\":" << m.total_generated_tokens
+               << ",\"draft_proposed\":" << m.draft_proposed
+               << ",\"draft_accepted\":" << m.draft_accepted
                << ",\"prefix_cached_tokens\":" << m.prefix_cached_tokens
                << ",\"avg_decode_tok_per_s\":" << m.avg_decode_tok_per_s
                << ",\"recent_tok_per_s\":" << m.recent_tok_per_s
                << ",\"kv_total_blocks\":" << m.kv_total_blocks
+               << ",\"kv_cache_mib\":" << m.kv_cache_mb
                << ",\"kv_used_blocks\":" << m.kv_used_blocks
                << ",\"rss_mib\":" << m.rss_mb
                << ",\"peak_rss_mib\":" << m.peak_rss_mb

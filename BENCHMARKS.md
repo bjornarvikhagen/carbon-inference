@@ -1,5 +1,78 @@
 # Qwen2.5-1.5B-Instruct on Apple M3 Pro
 
+## Serving and decode checks (2026-12-18)
+
+Carbon's standard single-stream benchmark ran with FP16 KV, GPU token feedback and no draft tokens. All three engines used the same M3 Pro and Qwen2.5-1.5B-Instruct. Each pair shared the same model file or directory. The GGUF and Safetensors rows have different quantization.
+
+| Decode tokens/s | Carbon | Reference | Difference |
+|---|---:|---:|---:|
+| GGUF Q4_K_M vs llama.cpp | 91.59 | 86.77 | +5.6% |
+| Affine Q4 vs MLX-LM | 109.94 | 106.14 | +3.6% |
+
+Each mean covers six warmed trials with 512 prompt tokens and 128 generation steps. We ran three trials per process in the order Carbon GGUF, llama-bench, Carbon affine, MLX-LM, then reversed that order. Use the single-stream commands below with three trials for both pairs. The tools generate their own prompt IDs and differ in timing conventions. The lead over MLX was smaller in the previous run below. These measurements do not establish a general lead across models or hardware.
+
+### Prompt lookup through the chat API
+
+| Carbon workload | Ordinary decode, tokens/s | Seven draft tokens, tokens/s | Accepted / proposed |
+|---|---:|---:|---:|
+| Copy a passage, affine | 100.15 | 394.72 | 392 / 392 |
+| Write a Python interval merger, affine | 111.58 | 112.30 | 8 / 28 |
+| Copy a passage, GGUF | 92.11 | 296.08 | 400 / 400 |
+
+Each process ran one warmup and three timed 128-token responses on loopback with prefix caching disabled. Counts include warmup and refer to one process. Affine rates average two processes per setting, reversing order on the second run. The two ordinary affine copy means were 89.56 and 110.73, and the draft means were 399.63 and 389.81. GGUF ran once per setting. We compared the decoded text with and without drafting and it matched for each row. The copy prompt measures a favorable case. New code had few reusable spans. No draft model was loaded.
+
+### Two concurrent requests
+
+A second client submitted a 1,024-token prompt after the first client received five of 64 tokens. The table shows medians of three trials after warmup on affine Q4. A cap applies to the total prompt work per mixed step. With one active decoder, 127 prompt tokens fill 128 rows. The 64-token cap creates 65 rows, requiring another tile for many projections.
+
+| Mixed prefill cap | Longest gap in existing stream | New request time to first token |
+|---|---:|---:|
+| Uncapped | 412 ms | 826 ms |
+| 255 | 206 ms | 818 ms |
+| 127 | 105 ms | 830 ms |
+| 63 | 60 ms | 943 ms |
+| 64 (separate run) | 101 ms | 1,546 ms |
+
+### Prefix reuse after restart
+
+One affine Q4 startup per mode with a 1,507-token completion prompt gave the following times. Startup includes model loading and polling for readiness at 50 ms intervals. Both warm paths reused 1,488 tokens and produced identical 16-token responses. Restoration checks the entire loaded model and snapshot, so short prompts may cost more to restore than to recompute.
+
+| Startup mode | Ready | First token after request | Approximate sum |
+|---|---:|---:|---:|
+| Cold | 326 ms | 1,247 ms | 1,574 ms |
+| Create snapshot | 1,906 ms | 42 ms | 1,947 ms |
+| Restore snapshot | 646 ms | 60 ms | 706 ms |
+
+### Cache precision and tuning
+
+For 4,096 tokens, Q8 KV reduced the page pool from 112 to 63 MiB plus 0.5 MiB of staging at 512 batch tokens. Three warmed affine trials averaged 110.01 tokens/s with FP16 KV and 107.75 with Q8. On 249 teacher-forced targets from `tests/sample.txt`, perplexity changed from 10.984 to 11.124 for affine and from 10.493 to 10.479 for GGUF. A larger corpus would be needed to assess quality generally.
+
+The optional short-batch tile tuner tried one, two and four SIMD partitions per projection. Two three-trial processes per setting in off/on/on/off order averaged 107.35 tokens/s with fixed splits and 101.43 with tuning, excluding first-use overhead. Both tuning and Q8 KV remain opt-in.
+
+```bash
+make -j6
+build/carbon-test
+affine=models/qwen2.5-1.5b-instruct-mlx-4bit
+gguf=models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+for n in 0 7; do
+  python3 benchmarks/stream.py "$affine" --draft-tokens "$n"
+  for model in "$affine" "$gguf"; do
+    python3 benchmarks/stream.py "$model" --draft-tokens "$n" \
+      --prompt "Repeat this text exactly without any introduction: $(cat tests/sample.txt)"
+  done
+done
+python3 benchmarks/serving.py "$affine"
+for q in 0 1; do
+  CARBON_KV_Q8=$q build/carbon-eval "$affine" single auto 3
+  for model in "$affine" "$gguf"; do
+    CARBON_KV_Q8=$q build/carbon-eval "$model" tests/sample.txt auto
+  done
+done
+for tune in 0 1 1 0; do
+  CARBON_TUNE_TILES=$tune CARBON_TRACE_TUNING=1 build/carbon-eval "$affine" single auto 3
+done
+```
+
 ## Single-stream results after GPU token feedback
 
 Carbon now queues one greedy decode step ahead within the current KV page. The GPU feeds the selected token directly into the next step while the CPU streams the previous result. For mixed GGUF projections, storing Q4_K query and key weights separately from Q6_K value weights reduced the resident weight allocation from 1,118.9 to 1,059.9 MiB.

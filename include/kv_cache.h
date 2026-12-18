@@ -41,9 +41,10 @@ public:
     uint32_t total_blocks() const { return num_blocks_; }
     uint32_t available_blocks() const;  // Free + evictable (ref_count == 0) cached blocks
     uint32_t active_pinned_blocks() const;
-    uint64_t prefix_hit_tokens() const { return prefix_hit_tokens_; }
-    uint64_t total_prompt_tokens() const { return total_prompt_tokens_; }
+    uint64_t prefix_hit_tokens() const { std::lock_guard lk(mu_); return prefix_hit_tokens_; }
+    uint64_t total_prompt_tokens() const { std::lock_guard lk(mu_); return total_prompt_tokens_; }
     double prefix_hit_rate() const {
+        std::lock_guard lk(mu_);
         return total_prompt_tokens_ > 0
                    ? static_cast<double>(prefix_hit_tokens_) / static_cast<double>(total_prompt_tokens_)
                    : 0.0;

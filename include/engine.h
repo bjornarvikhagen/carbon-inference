@@ -55,6 +55,9 @@ struct EngineConfig {
     uint32_t num_kv_blocks = 0;           // 0 = auto-size from available unified memory budget
     size_t kv_cache_budget_mb = 2048;     // Default 2 GB KV cache pool if num_kv_blocks == 0
     bool enable_prefix_cache = true;
+    uint32_t draft_tokens = 0;       // Prompt lookup, solo greedy only (0..7)
+    uint32_t mixed_prefill = 0;      // Limit total prefill tokens when decoding (0 = remaining budget)
+    std::string prefix_file, prefix_snapshot;
 };
 
 struct EngineMetrics {
@@ -64,6 +67,7 @@ struct EngineMetrics {
     uint64_t queued_requests = 0;
     uint64_t total_prompt_tokens = 0;
     uint64_t total_generated_tokens = 0;
+    uint64_t draft_proposed = 0, draft_accepted = 0;
     uint64_t prefix_cached_tokens = 0;
     double avg_decode_tok_per_s = 0.0;
     double recent_tok_per_s = 0.0;
@@ -174,12 +178,15 @@ private:
     std::atomic<uint64_t> completed_requests_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_generated_tokens_{0};
-    double engine_active_decode_ms_ = 0.0;
+    std::atomic<uint64_t> draft_proposed_{0}, draft_accepted_{0};
+    std::atomic<double> engine_active_decode_ms_{0.0};
     double recent_window_start_ms_ = 0.0;
     uint64_t recent_window_tokens_ = 0;
     std::atomic<double> recent_tok_per_s_{0.0};
 
+    void prepare_prefix();
     void scheduler_loop();
+    void emit_token(SequenceState& seq, int32_t token, double time_ms);
     int32_t sample_token(SequenceState& seq, uint32_t logit_row_idx);
     void release_sequence(SequenceState& seq);
 };

@@ -5,17 +5,27 @@
 #include "loader.h"
 
 int main(int argc, char** argv) try {
+    bool draft = false, kv_q8 = false;
+    while (argc > 1) {
+        const std::string option(argv[1]);
+        if (option == "--draft") draft = true;
+        else if (option == "--kv-q8") kv_q8 = true;
+        else break;
+        ++argv;
+        --argc;
+    }
     if (argc < 2 || argc > 3) {
-        std::cerr << "Usage: carbon-chat MODEL [PROMPT]\n";
+        std::cerr << "Usage: carbon-chat [--draft] [--kv-q8] MODEL [PROMPT]\n";
         return 1;
     }
     carbon::ModelWeights weights;
     carbon::Tokenizer tokenizer;
     carbon::ModelLoader::load(argv[1], weights, tokenizer, {});
-    auto backend = carbon::create_metal_backend();
+    auto backend = carbon::create_metal_backend("", kv_q8);
     if (!backend) throw std::runtime_error("Metal unavailable");
     carbon::EngineConfig config;
     config.max_concurrent_seqs = 1;
+    config.draft_tokens = draft ? 7 : 0;
     config.kv_cache_budget_mb = 1024;
     carbon::InferenceEngine engine(std::move(weights), std::move(tokenizer), std::move(backend), config);
     const auto& tok = engine.tokenizer();

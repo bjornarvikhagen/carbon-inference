@@ -13,6 +13,7 @@ CORE_OBJS := \
 	$(BUILD_DIR)/neon_backend.o \
 	$(BUILD_DIR)/metal_backend.o \
 	$(BUILD_DIR)/engine.o \
+	$(BUILD_DIR)/prefix_snapshot.o \
 	$(BUILD_DIR)/server.o
 
 BINARIES := \

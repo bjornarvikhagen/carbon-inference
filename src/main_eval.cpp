@@ -108,7 +108,11 @@ int main(int argc, char** argv) try {
     else if (dtype != "auto")
         throw std::runtime_error("Unknown dtype");
     ModelLoader::load(argv[1], weights, tok, opts);
-    auto gpu = create_metal_backend();
+    auto enabled = [](const char* key) {
+        const char* value = std::getenv(key);
+        return value && !std::strcmp(value, "1");
+    };
+    auto gpu = create_metal_backend("", enabled("CARBON_KV_Q8"), enabled("CARBON_TUNE_TILES"));
     if (!gpu) throw std::runtime_error("Metal unavailable");
     auto& cfg = weights.config;
     uint32_t capacity = (mode == "speed" || mode == "single") ? 4096 : std::min(32768u, cfg.max_seq_len);
