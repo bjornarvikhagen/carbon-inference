@@ -507,7 +507,7 @@ void HttpServer::handle_client(int client_fd) {
                 }
 
                 // Emit delta token if present
-                if (ch.token_id >= 0) {
+                if (ch.token_id >= 0 || !ch.text_delta.empty()) {
                     std::ostringstream ev;
                     ev << "data: {\"id\":\"" << req_uid
                        << "\",\"object\":\"" << (is_chat ? "chat.completion.chunk" : "text_completion")

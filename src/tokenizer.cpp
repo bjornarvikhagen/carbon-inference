@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -298,7 +299,17 @@ bool Tokenizer::load_hf_json(const std::string& path) {
         is_byte_bpe = false;
     }
 
-    init_from_vocab(std::move(id_to_tok), {}, std::move(merges), bos, eos, is_byte_bpe, "", std::move(tok_types));
+    // Safetensors checkpoints keep the chat template alongside tokenizer.json.
+    // Recognize the same templates as the GGUF loader, without executing Jinja.
+    std::string chat_template;
+    std::ifstream config(std::filesystem::path(path).parent_path() / "tokenizer_config.json");
+    if (config) {
+        std::ostringstream text;
+        text << config.rdbuf();
+        chat_template = parse_json(text.str())["chat_template"].as_string();
+    }
+    init_from_vocab(std::move(id_to_tok), {}, std::move(merges), bos, eos, is_byte_bpe,
+                    chat_template, std::move(tok_types));
     return true;
 }
 

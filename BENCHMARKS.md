@@ -1,5 +1,28 @@
 # Qwen2.5-1.5B-Instruct on Apple M3 Pro
 
+## Chat and cache regression checks (2026-12-18)
+
+The final affine Q4 chat run with seven draft tokens returned the same decoded text as standard decoding on all 43 requests. It completed every stream, including eight simultaneous questions sharing a long prefix. In the cargo manifest, the model found a code in the middle of a 6,106-token prompt, followed a change from MARBLE to VIOLET and returned to MARBLE when the original prompt came back. A separate test with this repository's manual and benchmark notes answered all eight factual questions, including two edits in the middle of roughly 10,650 tokens.
+
+The original draft run repeated three paragraphs of a story. The current matcher uses only the input prompt and requires 12 matching tokens. In the final run the story ended normally and the coding prompt produced three distinct examples. An isolated rerun of the 128-token passage-copy task averaged 94.29 tokens/s without drafting and 228.81 with drafting, with identical text across modes. The copy speed table below predates the stricter match and the Qwen template fix.
+
+The checks look for repeated sentences and adjacent loops, expected facts, invalid streaming events, stop-string leakage and response limits. They do not establish general correctness. The model sometimes added words despite a one-word instruction. Both API modes missed the same emoji-only copying request, as did MLX-LM. A separate mixed text and emoji request returned valid UTF-8 in both modes. GGUF repeated a Norwegian sentence under greedy decoding. Three sampled runs avoided the duplicate but still produced poor Norwegian.
+
+**KV eviction.** In a 28 MiB FP16 pool with 64 pages, an 801-token prompt initially reused 800 tokens. An unrelated 385-token prompt needed 25 pages, evicting 11 cached pages. After that request, the original build reused zero tokens. Releasing pages in reverse kept all 39 surviving pages reachable, for 624 reused tokens. The unit test also forces six successive evictions and checks the surviving prefix length at each step.
+
+```bash
+make -j6
+build/carbon-test
+affine=models/qwen2.5-1.5b-instruct-mlx-4bit
+python3 -B benchmarks/serving.py "$affine" --pressure
+python3 -B benchmarks/chat_behavior.py "$affine" >build/chat-base.jsonl
+python3 -B benchmarks/chat_behavior.py "$affine" --draft >build/chat-draft.jsonl
+python3 -B benchmarks/chat_behavior.py "$affine" --draft --q8 >build/chat-q8.jsonl
+python3 -B benchmarks/chat_behavior.py models/qwen2.5-1.5b-instruct-q4_k_m.gguf --draft >build/chat-gguf.jsonl
+```
+
+Each JSON line contains a named case, its answer, token counts and any flags. Compare by name because concurrent responses can arrive in different orders. Transport failures make the script exit unsuccessfully. Review `miss` and `loop` flags separately for model quality.
+
 ## Serving and decode checks (2026-12-18)
 
 Carbon's standard single-stream benchmark ran with FP16 KV, GPU token feedback and no draft tokens. All three engines used the same M3 Pro and Qwen2.5-1.5B-Instruct. Each pair shared the same model file or directory. The GGUF and Safetensors rows have different quantization.

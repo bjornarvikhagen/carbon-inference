@@ -41,12 +41,12 @@ def measure(port, prompt, tokens):
 
 
 @contextmanager
-def local_server(binary, model, *options):
+def local_server(binary, model, *options, kv_mb=256):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     command = [binary, "--model", model, "--backend", "metal", "--host", "127.0.0.1",
-               "--port", str(port), "--kv-mb", "256", *options]
+               "--port", str(port), "--kv-mb", str(kv_mb), *options]
     server = subprocess.Popen(command)
     try:
         for _ in range(600):

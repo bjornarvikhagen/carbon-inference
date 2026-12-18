@@ -145,7 +145,9 @@ uint64_t PagedKVCacheManager::register_full_block(
 void PagedKVCacheManager::release_blocks(const std::vector<int32_t>& blocks) {
     if (blocks.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
-    for (int32_t bid : blocks) {
+    // Give the tail the oldest ticks so LRU preserves the usable prefix.
+    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+        const int32_t bid = *it;
         if (bid < 0 || static_cast<uint32_t>(bid) >= num_blocks_) continue;
         auto& m = blocks_[static_cast<size_t>(bid)];
         assert(m.ref_count > 0);

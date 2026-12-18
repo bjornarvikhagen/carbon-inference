@@ -120,6 +120,17 @@ void test_tokenizer() {
     std::string chat = tok.apply_chat_template(msgs, true);
     auto chat_ids = tok.encode(chat, false);
     ASSERT_TRUE(chat_ids.size() > 4, "Chat template tokenization too short");
+    char path[] = "/tmp/carbon-template-XXXXXX";
+    ASSERT_TRUE(mkdtemp(path), "Tokenizer temp directory");
+    const std::filesystem::path dir(path);
+    std::ofstream(dir / "tokenizer.json") << R"({"model":{"vocab":{"x":0}}})";
+    std::ofstream(dir / "tokenizer_config.json")
+        << R"({"chat_template":"You are Qwen, created by Alibaba Cloud. You are a helpful assistant."})";
+    ASSERT_TRUE(tok.load_hf_json((dir / "tokenizer.json").string()), "Cannot load HF tokenizer");
+    ASSERT_TRUE(tok.apply_chat_template({{"user", "Hi!"}}).starts_with("<|im_start|>system\nYou are Qwen,"),
+                "Missing HF default system message");
+    ASSERT_TRUE(tok.apply_chat_template(msgs) == chat, "Explicit system message was overridden");
+    std::filesystem::remove_all(dir);
     std::printf("[PASS] Byte-level BPE Tokenizer & Chat Template\n");
 }
 
@@ -151,6 +162,26 @@ void test_paged_kv_prefix_cache_and_lru() {
     kv.release_blocks(m1.matched_blocks);
     kv.release_blocks(b_extra);
     ASSERT_TRUE(kv.available_blocks() == 6, "All 6 blocks should be available after release");
+    // Pin an additional page on each iteration to force one eviction.
+    // Prefix lookup must still reach every surviving full page.
+    constexpr uint32_t pages = 6;
+    std::vector<int32_t> long_prompt(pages * carbon::KV_BLOCK_SIZE + 1);
+    std::iota(long_prompt.begin(), long_prompt.end(), 1000);
+    std::vector<int32_t> cached, pressure;
+    ASSERT_TRUE(kv.allocate_blocks(pages, cached), "Failed to fill the cache");
+    uint64_t parent = 0;
+    for (uint32_t i = 0; i < pages; ++i)
+        parent = kv.register_full_block(cached[i], parent, long_prompt.data() + i * carbon::KV_BLOCK_SIZE);
+    kv.release_blocks(cached);
+    for (uint32_t i = 1; i <= pages; ++i) {
+        ASSERT_TRUE(kv.allocate_blocks(1, pressure), "Failed to evict an unpinned page");
+        auto hit = kv.match_and_pin_prefix(long_prompt);
+        ASSERT_TRUE(hit.matched_tokens == (pages - i) * carbon::KV_BLOCK_SIZE,
+                    "LRU evicted a prefix page before its tail");
+        kv.release_blocks(hit.matched_blocks);
+    }
+    kv.release_blocks(pressure);
+    ASSERT_TRUE(kv.available_blocks() == pages, "Leaked blocks under eviction pressure");
     std::printf("[PASS] Paged KV Allocator, Prefix Cache & LRU Eviction\n");
 }
 
@@ -447,7 +478,10 @@ void test_prompt_lookup_and_scheduling() {
     SamplingParams sp;
     sp.max_tokens = 38;
     sp.ignore_eos = true;
-    const std::vector<int32_t> prompt{0,0,0,0,0,7,8,0,0,0,0};
+    // A 12-token match after the first emitted zero, two correct proposals
+    // and then a deliberate mismatch. Position 26 has room before page end.
+    const std::vector<int32_t> prompt{1,2,3,4,5,6,7,8,9,10,11,0,0,0,7,
+                                      1,2,3,4,5,6,7,8,9,10,11};
     int calls = 0;
     engine.submit_request(prompt, sp, [&](const StreamChunk& ch) {
         ASSERT_TRUE(ch.token_id == 0, "Rejected draft escaped");
@@ -463,13 +497,14 @@ void test_prompt_lookup_and_scheduling() {
     ASSERT_TRUE(!m.kv_used_blocks, "Leaked draft pages");
 
     calls = 0;
-    engine.submit_request(std::vector<int32_t>(5, 0), sp, [&](const StreamChunk&) { return ++calls < 3; });
+    engine.submit_request(prompt, sp, [&](const StreamChunk&) { return ++calls < 3; });
     while (engine.step_once()) {}
     ASSERT_TRUE(calls == 3 && !engine.metrics().kv_used_blocks, "Cancellation during verification");
     calls = 0;
     sp.stop_strings = {"<unk><unk><unk>"};
-    engine.submit_request(std::vector<int32_t>(5, 0), sp, [&](const StreamChunk& ch) {
+    engine.submit_request(prompt, sp, [&](const StreamChunk& ch) {
         ++calls;
+        ASSERT_TRUE(ch.text_delta.empty(), "Part of a stop string leaked to the client");
         if (ch.finished) ASSERT_TRUE(ch.finish_reason == "stop", "Missed stop string");
         return true;
     });
@@ -477,6 +512,13 @@ void test_prompt_lookup_and_scheduling() {
     ASSERT_TRUE(calls == 3, "Emitted past a stop string in a draft");
     sp.stop_strings.clear();
     auto proposed = engine.metrics().draft_proposed;
+    engine.submit_request({1,2,3,0,0,0,7,1,2,3}, sp, nullptr);
+    while (engine.step_once()) {}
+    ASSERT_TRUE(engine.metrics().draft_proposed == proposed, "Drafted from a short phrase");
+    sp.max_tokens = 26;
+    engine.submit_request({10,11,12,13,14,15}, sp, nullptr);
+    while (engine.step_once()) {}
+    ASSERT_TRUE(engine.metrics().draft_proposed == proposed, "Drafted from the answer itself");
     sp.repetition_penalty = 1.2f;
     sp.max_tokens = 5;
     engine.submit_request(prompt, sp, nullptr);
@@ -495,12 +537,59 @@ void test_prompt_lookup_and_scheduling() {
     }
     while (engine.step_once()) {}
     ASSERT_TRUE(second == 5, "Competing prompt did not finish");
-    auto cancelled = engine.generate_from_tokens(std::vector<int32_t>(5, 0), sp,
+    sp.stop_strings = {"unk><u", "nk>"};
+    auto partial = engine.generate_from_tokens({9}, sp);
+    ASSERT_TRUE(partial.text == "<u" && partial.finish_reason == "stop", "Mid-token stop handling");
+    sp.stop_strings = {"<unk><unk>!"};
+    sp.max_tokens = 2;
+    ASSERT_TRUE(engine.generate_from_tokens({9}, sp).text == "<unk><unk>", "Length dropped stop prefix");
+    sp.stop_strings.clear();
+    sp.max_tokens = 5;
+    auto cancelled = engine.generate_from_tokens(prompt, sp,
         [](const StreamChunk& ch) { return ch.completion_tokens < 3; });
     ASSERT_TRUE(cancelled.finish_reason == "cancelled" && cancelled.completion_tokens == 3,
                 "Synchronous stream cancellation");
     engine.stop();
     std::printf("[PASS] Draft verification, cancellation, page boundaries and mixed scheduling\n");
+}
+
+// Deterministic byte fallback tokens, including incomplete characters at EOS.
+void test_stream_pieces() {
+    using namespace carbon;
+    class Script : public ComputeBackend {
+        size_t offset = 0;
+    public:
+        std::vector<int32_t> tokens;
+        BackendInfo info() const override { return {}; }
+        void init(const ModelWeights&, uint32_t, uint32_t, uint32_t) override {}
+        void read_logits_row_fp32(uint32_t, float*) const override {}
+        size_t kv_cache_bytes() const override { return 0; }
+        void forward(const RaggedBatchInput& batch, int32_t* out) override {
+            ASSERT_TRUE(batch.num_logit_tokens == 1 && batch.greedy_only, "Expected one greedy row");
+            *out = tokens.at(offset++);
+        }
+    };
+    auto script = std::make_unique<Script>();
+    for (unsigned char byte : std::string("Hi 🐧!END")) script->tokens.push_back(4 + byte);
+    script->tokens.insert(script->tokens.end(), {2, 4 + 0xf0, 4 + 0x9f, 2});
+    ModelWeights w;
+    Tokenizer tok;
+    ModelLoader::build_synthetic_model("tiny", w, tok, WeightDType::FP16);
+    EngineConfig cfg;
+    cfg.num_kv_blocks = 4;
+    InferenceEngine engine(std::move(w), std::move(tok), std::move(script), cfg);
+    SamplingParams sp;
+    sp.stop_strings = {"END!"};
+    std::string streamed;
+    auto result = engine.generate_from_tokens({5}, sp, [&](const StreamChunk& ch) {
+        if (ch.text_delta.find_first_of("🐧") != std::string::npos)
+            ASSERT_TRUE(ch.text_delta == "🐧", "Partial UTF-8 in a stream event");
+        streamed += ch.text_delta;
+        return true;
+    });
+    ASSERT_TRUE(result.text == "Hi 🐧!END" && result.text == streamed, "UTF-8 or pending stop lost at EOS");
+    ASSERT_TRUE(engine.generate_from_tokens({5}, sp).text == "\xef\xbf\xbd", "Incomplete UTF-8 at EOS");
+    std::printf("[PASS] Streaming UTF-8, stop prefix and EOS flushing\n");
 }
 
 void test_prefix_snapshot() {
@@ -863,6 +952,7 @@ int main() {
     test_paged_kv_prefix_cache_and_lru();
     test_gguf_roundtrip_and_continuous_batching();
     test_prompt_lookup_and_scheduling();
+    test_stream_pieces();
     test_metal_vs_neon_parity_if_available();
     test_http_and_sse_server();
     std::printf("=== ALL TESTS PASSED ===\n");

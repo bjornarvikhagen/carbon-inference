@@ -137,7 +137,7 @@ private:
         uint32_t cached_prefix_tokens = 0;
 
         std::string pending_utf8;
-        std::string full_decoded_text;
+        std::string pending_stop;
         uint64_t rng_state = 0x853c49e6748fea9bULL;
 
         double enqueue_ms = 0.0;

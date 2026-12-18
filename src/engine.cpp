@@ -16,6 +16,40 @@ inline float next_uniform01(uint64_t& state) {
     return static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
 }
 
+// A byte-level tokenizer can split one character across several tokens.
+// Each callback must still be valid UTF-8 on its own (especially SSE JSON).
+void complete_utf8(std::string& delta, std::string& pending, bool final) {
+    if (!pending.empty()) {
+        delta.insert(0, pending);
+        pending.clear();
+    }
+    size_t i = 0;
+    while (i < delta.size()) {
+        const uint8_t first = delta[i];
+        if (first < 0x80) { ++i; continue; }
+        const size_t width = first < 0xc2 || first > 0xf4 ? 0 :
+                             first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+        size_t n = 1;
+        while (n < width && i + n < delta.size()) {
+            const uint8_t b = delta[i + n];
+            if ((b & 0xc0) != 0x80) break;
+            if (n == 1 && ((first == 0xe0 && b < 0xa0) || (first == 0xed && b >= 0xa0) ||
+                           (first == 0xf0 && b < 0x90) || (first == 0xf4 && b >= 0x90))) break;
+            ++n;
+        }
+        if (n == width) {
+            i += width;
+        } else if (n < width && i + n == delta.size() && !final) {
+            pending = delta.substr(i);
+            delta.resize(i);
+            break;
+        } else {
+            delta.replace(i, n, "\xef\xbf\xbd");
+            i += 3;
+        }
+    }
+}
+
 }  // namespace
 
 InferenceEngine::InferenceEngine(
@@ -166,13 +200,8 @@ GenerationResult InferenceEngine::generate_from_tokens(
             if (on_stream) {
                 keep_going = on_stream(ch);
             }
-            if (ch.token_id >= 0 && !ch.finished) {
-                acc.token_ids.push_back(ch.token_id);
-                acc.text += ch.text_delta;
-            } else if (ch.token_id >= 0 && ch.finished && ch.finish_reason == "length") {
-                acc.token_ids.push_back(ch.token_id);
-                acc.text += ch.text_delta;
-            }
+            if (ch.token_id >= 0) acc.token_ids.push_back(ch.token_id);
+            acc.text += ch.text_delta;
             if ((ch.finished || !keep_going) && !promise_set) {
                 acc.finish_reason = ch.finished ? ch.finish_reason : "cancelled";
                 acc.completion_tokens = ch.completion_tokens;
@@ -233,7 +262,8 @@ bool InferenceEngine::step_once() {
         if (first_prompt != running_seqs_.end())
             first_prompt = std::stable_partition(first_prompt, running_seqs_.end(), decoding);
         uint32_t reserved_tokens = uint32_t(first_prompt - running_seqs_.begin());
-        if (reserved_tokens && cfg_.mixed_prefill)
+        if (reserved_tokens && cfg_.mixed_prefill &&
+            (first_prompt != running_seqs_.end() || !waiting_queue_.empty()))
             budget = reserved_tokens + std::min(cfg_.mixed_prefill, budget - reserved_tokens);
         for (auto it = first_prompt; it != running_seqs_.end(); ++it)
             reserved_tokens += std::min(budget - reserved_tokens,
@@ -341,17 +371,22 @@ bool InferenceEngine::step_once() {
                 uint32_t(KV_BLOCK_SIZE - 1 - pos % KV_BLOCK_SIZE),
                 sampling.max_tokens - uint32_t(seq.generated_tokens.size()),
                 weights_.config.max_seq_len - pos - 1});
-            uint32_t best = 3;
-            for (uint32_t end = pos; end >= 3 && pos - end < 4096 && limit > 1; --end) {
+            // Only copy from the input. Reusing this answer's own phrases
+            // can send greedy decoding down a different, repetitive path.
+            const uint32_t prompt_size = uint32_t(seq.prompt_tokens.size());
+            // Short stock phrases are weak evidence of copying. Use a full
+            // 12-token match, and suspend feedback one step before a possible hit.
+            constexpr uint32_t match = 12;
+            for (uint32_t end = prompt_size - 1;
+                 end >= match - 1 && prompt_size - end <= 4096 && limit > 1; --end) {
                 uint32_t len = 0;
-                while (len < 12 && len < end &&
-                       get_seq_token_at(seq, end-1-len) == get_seq_token_at(seq, pos-len)) ++len;
-                possible_match |= len >= 3;
-                if (len <= best) continue;
-                best = len;
+                while (len < match && len < end &&
+                       seq.prompt_tokens[end - 1 - len] == get_seq_token_at(seq, pos - len)) ++len;
+                possible_match |= len >= match - 1;
+                if (len != match) continue;
                 source = end;
-                proposals = std::min(limit - 1, pos + 1 - end);
-                if (len == 12) break;
+                proposals = std::min(limit - 1, prompt_size - end);
+                break;
             }
             q_len += proposals;
             draft_proposed_.fetch_add(proposals, std::memory_order_relaxed);
@@ -362,19 +397,8 @@ bool InferenceEngine::step_once() {
         if (needed_blocks > seq.block_table.size()) {
             uint32_t add_b = needed_blocks - static_cast<uint32_t>(seq.block_table.size());
             if (!kv_manager_->allocate_blocks(add_b, seq.block_table)) {
-                // KV cache completely full: finish sequence gracefully with "length"
-                seq.finished = true;
-                if (seq.callback) {
-                    StreamChunk fin;
-                    fin.finished = true;
-                    fin.finish_reason = "length";
-                    fin.prompt_tokens = static_cast<uint32_t>(seq.prompt_tokens.size());
-                    fin.completion_tokens = static_cast<uint32_t>(seq.generated_tokens.size());
-                    fin.cached_prefix_tokens = seq.cached_prefix_tokens;
-                    fin.ttft_ms = seq.first_token_ms > 0 ? (seq.first_token_ms - seq.enqueue_ms) : 0.0;
-                    seq.callback(fin);
-                }
-                completed_requests_.fetch_add(1, std::memory_order_relaxed);
+                // Flush any buffered text even if the pool fills before EOS.
+                emit_token(seq, -1, now_ms());
                 continue;
             }
         }
@@ -535,52 +559,46 @@ void InferenceEngine::emit_token(SequenceState& seq, int32_t next_tok, double ti
     }
     const double ttft = seq.first_token_ms - seq.enqueue_ms;
 
-    const bool hit_eos = (!seq.sampling.ignore_eos) && tokenizer_.is_stop_token(next_tok);
-    if (hit_eos) {
-        seq.finished = true;
-        completed_requests_.fetch_add(1, std::memory_order_relaxed);
-        if (seq.callback) {
-            StreamChunk ch;
-            ch.token_id = -1;
-            ch.finished = true;
-            ch.finish_reason = "stop";
-            ch.prompt_tokens = static_cast<uint32_t>(seq.prompt_tokens.size());
-            ch.completion_tokens = static_cast<uint32_t>(seq.generated_tokens.size());
-            ch.cached_prefix_tokens = seq.cached_prefix_tokens;
-            ch.ttft_ms = ttft;
-            seq.callback(ch);
-        }
-        return;
-    }
-
-    seq.generated_tokens.push_back(next_tok);
-    std::string delta = tokenizer_.decode_token(next_tok);
-    bool hit_stop_str = false;
-    const auto previous_size = seq.full_decoded_text.size();
-    if (!seq.sampling.stop_strings.empty()) seq.full_decoded_text += delta;
-    for (const auto& stop : seq.sampling.stop_strings) {
-        if (stop.empty()) continue;
-        const auto start = previous_size > stop.size() ? previous_size - stop.size() : 0;
-        if (seq.full_decoded_text.find(stop, start) != std::string::npos) {
-            hit_stop_str = true;
-            break;
-        }
-    }
-
-    const bool hit_len = (seq.generated_tokens.size() >= seq.sampling.max_tokens) ||
+    const bool hit_eos = next_tok >= 0 && (!seq.sampling.ignore_eos) && tokenizer_.is_stop_token(next_tok);
+    if (!hit_eos && next_tok >= 0) seq.generated_tokens.push_back(next_tok);
+    const bool hit_len = next_tok < 0 || (seq.generated_tokens.size() >= seq.sampling.max_tokens) ||
                          (seq.num_computed_tokens + 1 >= weights_.config.max_seq_len);
-
     StreamChunk ch;
-    ch.token_id = next_tok;
-    ch.text_delta = std::move(delta);
+    ch.token_id = hit_eos ? -1 : next_tok;
+    if (ch.token_id >= 0) ch.text_delta = tokenizer_.decode_token(next_tok);
+    bool hit_stop_str = false;
+    if (!seq.sampling.stop_strings.empty()) {
+        // Retain only suffixes which could still become a stop string. A
+        // match may begin inside a token or span multiple streaming events.
+        std::string& pending = seq.pending_stop;
+        pending += ch.text_delta;
+        size_t match = std::string::npos;
+        size_t hold = 0;
+        for (const auto& stop : seq.sampling.stop_strings) {
+            if (stop.empty()) continue;
+            match = std::min(match, pending.find(stop));
+            if (hit_eos || hit_len) continue;
+            for (size_t n = std::min(pending.size(), stop.size() - 1); n > hold; --n) {
+                if (pending.compare(pending.size() - n, n, stop, 0, n) == 0) {
+                    hold = n;
+                    break;
+                }
+            }
+        }
+        hit_stop_str = match != std::string::npos;
+        const auto send = hit_stop_str ? match : pending.size() - hold;
+        ch.text_delta.assign(pending, 0, send);
+        pending.erase(0, send);
+    }
+    complete_utf8(ch.text_delta, seq.pending_utf8, hit_eos || hit_len || hit_stop_str);
     ch.prompt_tokens = static_cast<uint32_t>(seq.prompt_tokens.size());
     ch.completion_tokens = static_cast<uint32_t>(seq.generated_tokens.size());
     ch.cached_prefix_tokens = seq.cached_prefix_tokens;
     ch.ttft_ms = ttft;
 
-    if (hit_stop_str || hit_len) {
+    if (hit_eos || hit_stop_str || hit_len) {
         ch.finished = true;
-        ch.finish_reason = hit_stop_str ? "stop" : "length";
+        ch.finish_reason = hit_eos || hit_stop_str ? "stop" : "length";
         seq.finished = true;
         completed_requests_.fetch_add(1, std::memory_order_relaxed);
     }

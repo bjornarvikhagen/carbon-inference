@@ -23,6 +23,26 @@ def complete(port, prompt, tokens):
     return result
 
 
+def pressure(args):
+    """Evict 11 of 50 prefix pages on Qwen2.5-1.5B with FP16 KV."""
+    original = list(range(300, 1101))
+    competing = list(range(2000, 2385))
+    with local_server(args.server, args.model, kv_mb=28) as port:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/metrics")
+        blocks = json.load(conn.getresponse())["kv_total_blocks"]
+        conn.close()
+        if blocks != 64:
+            raise RuntimeError(f"Pressure test requires a 64-page pool, found {blocks}")
+        hits = []
+        for prompt in (original, original, competing, original):
+            usage = complete(port, prompt, 1)["usage"]
+            hits.append(usage["prompt_tokens_details"]["cached_tokens"])
+        print(f"cached_tokens={hits}")
+        if hits != [0, 800, 0, 624]:
+            raise RuntimeError("Unexpected retained prefix under eviction pressure")
+
+
 def prefix(args, directory):
     path = directory / "prefix.txt"
     prefix = Path("tests/sample.txt").read_text() * 6
@@ -74,7 +94,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
     parser.add_argument("--server", default="build/carbon-serve")
+    parser.add_argument("--pressure", action="store_true", help="Only run the Qwen2.5-1.5B eviction test")
     args = parser.parse_args()
+    if args.pressure:
+        pressure(args)
+        raise SystemExit
     with tempfile.TemporaryDirectory() as name:
         prefix(args, Path(name))
     for limit in (63, 127, 255, 0, 64):
