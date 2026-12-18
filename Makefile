@@ -1,7 +1,7 @@
 CXX       := clang++
 CXXFLAGS  := -O3 -DNDEBUG -std=c++20 -mcpu=apple-m3 -Wall -Wextra -Wno-unused-parameter -Iinclude -Ibuild
 OBJCFLAGS := $(CXXFLAGS) -fobjc-arc
-LDFLAGS   := -framework Metal -framework Foundation -lpthread
+LDFLAGS   := -framework Metal -framework Foundation -framework CoreFoundation -lpthread
 
 BUILD_DIR := build
 
@@ -54,6 +54,13 @@ $(BUILD_DIR)/carbon-bench: $(CORE_OBJS) $(BUILD_DIR)/main_bench.o
 
 $(BUILD_DIR)/carbon-test: $(CORE_OBJS) $(BUILD_DIR)/test_engine.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/fuzz-engine: tests/fuzz_engine.cpp $(CORE_OBJS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+.PHONY: fuzz
+fuzz: $(BUILD_DIR)/fuzz-engine
+	./$(BUILD_DIR)/fuzz-engine
 
 test: $(BUILD_DIR)/carbon-test
 	./$(BUILD_DIR)/carbon-test

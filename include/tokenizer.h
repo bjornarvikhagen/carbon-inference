@@ -70,6 +70,7 @@ private:
     std::vector<int32_t> stop_ids_;
     bool byte_level_bpe_ = true;  // GPT-2 / Llama-3 / Qwen2.5 unicode-byte mapping
     bool add_bos_token_ = false;
+    bool normalize_nfc_ = false;
     std::string pre_tokenizer_ = "qwen2";  // "qwen2", "llama3", "gpt2"
     std::string template_style_ = "chatml"; // "llama3" or "chatml"
     std::string default_system_prompt_;

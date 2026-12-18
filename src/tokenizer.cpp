@@ -1,13 +1,36 @@
+#include <CoreFoundation/CFString.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <sstream>
+#include <type_traits>
 
 #include "tokenizer.h"
 
 namespace carbon {
 
 namespace {
+
+// Preserve byte fallback for invalid UTF-8. Only checkpoints declaring NFC
+// request this normalization, and special tokens are split off beforehand.
+std::string normalize_nfc(std::string_view text) {
+    auto input = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(text.data()),
+                                         text.size(), kCFStringEncodingUTF8, false);
+    if (!input) return std::string(text);
+    auto normalized = CFStringCreateMutableCopy(nullptr, 0, input);
+    CFRelease(input);
+    if (!normalized) throw std::bad_alloc();
+    std::unique_ptr<std::remove_pointer_t<CFMutableStringRef>, decltype(&CFRelease)> owned(normalized, CFRelease);
+    CFStringNormalize(normalized, kCFStringNormalizationFormC);
+    const auto range = CFRangeMake(0, CFStringGetLength(normalized));
+    CFIndex bytes = 0;
+    CFStringGetBytes(normalized, range, kCFStringEncodingUTF8, 0, false, nullptr, 0, &bytes);
+    std::string out(bytes, '\0');
+    CFStringGetBytes(normalized, range, kCFStringEncodingUTF8, 0, false,
+                     reinterpret_cast<UInt8*>(out.data()), bytes, nullptr);
+    return out;
+}
 
 void cp_to_utf8(uint32_t cp, std::string& s) {
     if (cp <= 0x7F) {
@@ -153,6 +176,7 @@ void Tokenizer::init_from_vocab(
     eos_id_ = eos_id;
     byte_level_bpe_ = is_gpt2_byte_bpe;
     add_bos_token_ = add_bos_token;
+    normalize_nfc_ = false;
 
     token_to_id_.clear();
     token_to_id_.reserve(id_to_token_.size());
@@ -310,6 +334,7 @@ bool Tokenizer::load_hf_json(const std::string& path) {
     }
     init_from_vocab(std::move(id_to_tok), {}, std::move(merges), bos, eos, is_byte_bpe,
                     chat_template, std::move(tok_types));
+    normalize_nfc_ = root["normalizer"]["type"].as_string() == "NFC";
     return true;
 }
 
@@ -344,6 +369,11 @@ void Tokenizer::init_synthetic(uint32_t vocab_size) {
 }
 
 std::vector<int32_t> Tokenizer::encode_segment(std::string_view text) const {
+    std::string normalized;
+    if (normalize_nfc_ && std::any_of(text.begin(), text.end(), [](unsigned char b) { return b >= 128; })) {
+        normalized = normalize_nfc(text);
+        text = normalized;
+    }
     std::vector<int32_t> out;
     if (text.empty()) return out;
 

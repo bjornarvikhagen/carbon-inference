@@ -242,6 +242,7 @@ void InferenceEngine::scheduler_loop() {
 
 bool InferenceEngine::step_once() {
     uint32_t budget = cfg_.max_batch_tokens;
+    std::vector<std::shared_ptr<SequenceState>> oversized;
     // 1. Prune cancelled sequences & admit new waiting sequences up to token/KV budget
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -279,6 +280,14 @@ bool InferenceEngine::step_once() {
                 continue;
             }
 
+            // No amount of eviction can make this prompt fit. Don't let it
+            // permanently block the queue, even with a fully cached prefix.
+            if (cand->prompt_tokens.size() > kv_token_capacity()) {
+                oversized.push_back(cand);
+                active_map_.erase(cand->id);
+                waiting_queue_.pop_front();
+                continue;
+            }
             PagedKVCacheManager::PrefixMatchResult pmatch;
             if (cfg_.enable_prefix_cache) {
                 pmatch = kv_manager_->match_and_pin_prefix(cand->prompt_tokens);
@@ -317,9 +326,10 @@ bool InferenceEngine::step_once() {
             running_seqs_.push_back(cand);
             reserved_tokens += chunk;
         }
-
-        if (running_seqs_.empty()) return false;
     }
+    // Callbacks can enqueue more work and must run outside queue_mu_.
+    for (const auto& seq : oversized) emit_token(*seq, -1, now_ms());
+    if (running_seqs_.empty()) return !oversized.empty();
 
     // 2. Construct Ragged Iteration Batch (Decode priority first, then Chunked Prefills!)
     batch_token_ids_.clear();
@@ -642,22 +652,16 @@ int32_t InferenceEngine::sample_token(SequenceState& seq, uint32_t logit_row_idx
 
     const float inv_temp = 1.0f / seq.sampling.temperature;
 
-    // 3. Fast Top-K pre-filter (O(V) nth_element instead of O(V log V) full sort over 152K vocab!)
-    int32_t k = seq.sampling.top_k;
-    if (k <= 0 || static_cast<uint32_t>(k) > V) {
-        // Even when top_k is unset, if top_p < 1.0 or min_p > 0, top 1024 nearly always covers 99.9999% mass;
-        // keep full V if top_p == 1.0 and min_p == 0.0
-        k = (seq.sampling.top_p < 0.9999f || seq.sampling.min_p > 0.0f)
-                ? static_cast<int32_t>(std::min<uint32_t>(V, 1024))
-                : static_cast<int32_t>(V);
-    }
+    // Top-p needs the mass of every candidate allowed by the caller.
+    const int32_t requested = seq.sampling.top_k;
+    const uint32_t k = requested > 0 ? std::min(uint32_t(requested), V) : V;
 
     struct Cand {
         float logit;
         int32_t id;
     };
 
-    if (static_cast<uint32_t>(k) == V && seq.sampling.top_p >= 0.9999f && seq.sampling.min_p <= 0.0f) {
+    if (k == V && seq.sampling.top_p >= 0.9999f && seq.sampling.min_p <= 0.0f) {
         // Direct Gumbel-max / categorical pass without sorting 152K items!
         float max_l = logits[0];
         for (uint32_t i = 1; i < V; ++i) max_l = std::max(max_l, logits[i]);
@@ -680,33 +684,42 @@ int32_t InferenceEngine::sample_token(SequenceState& seq, uint32_t logit_row_idx
         cands[i] = {logits[i], static_cast<int32_t>(i)};
     }
     auto cmp = [](const Cand& a, const Cand& b) { return a.logit == b.logit ? a.id < b.id : a.logit > b.logit; };
-    if (static_cast<uint32_t>(k) < V) {
+    if (k < V) {
         std::nth_element(cands.begin(), cands.begin() + k, cands.end(), cmp);
         cands.resize(static_cast<size_t>(k));
     }
-    std::sort(cands.begin(), cands.end(), cmp);
-
-    const float max_logit = cands[0].logit;
-    float sum_p = 0.0f;
+    const auto& sampling = seq.sampling;
+    const bool nucleus = sampling.top_p < 0.9999f;
+    const float peak = std::min_element(cands.begin(), cands.end(), cmp)->logit;
+    double total = 0;
     for (auto& c : cands) {
-        c.logit = std::exp((c.logit - max_logit) * inv_temp);
-        sum_p += c.logit;
+        c.logit = std::exp((c.logit - peak) * inv_temp);
+        total += c.logit;
     }
+    const double threshold = sampling.top_p * total;
 
-    // Min-P & Top-P nucleus truncation
-    const float min_p_thresh = seq.sampling.min_p * cands[0].logit;
-    const float top_p_thresh = seq.sampling.top_p * sum_p;
-    float kept_sum = 0.0f;
+    // Discard a lower half only when the upper half alone already covers
+    // the requested mass. Peaked distributions rarely need a full sort.
+    while (nucleus && cands.size() > 1024) {
+        auto mid = cands.begin() + cands.size()/2;
+        std::nth_element(cands.begin(), mid, cands.end(), cmp);
+        double mass = 0;
+        for (auto it = cands.begin(); it != mid; ++it) mass += it->logit;
+        if (mass < threshold) break;
+        cands.erase(mid, cands.end());
+    }
+    std::sort(cands.begin(), cands.end(), cmp);
+    double kept_sum = 0;
     size_t keep_n = 0;
     for (size_t i = 0; i < cands.size(); ++i) {
-        if (i > 0 && seq.sampling.min_p > 0.0f && cands[i].logit < min_p_thresh) break;
+        if (i > 0 && cands[i].logit < sampling.min_p) break;
         kept_sum += cands[i].logit;
         keep_n = i + 1;
-        if (seq.sampling.top_p < 0.9999f && kept_sum >= top_p_thresh) break;
+        if (nucleus && kept_sum >= threshold) break;
     }
 
-    float r = next_uniform01(seq.rng_state) * kept_sum;
-    float cdf = 0.0f;
+    const double r = next_uniform01(seq.rng_state) * kept_sum;
+    double cdf = 0;
     for (size_t i = 0; i < keep_n; ++i) {
         cdf += cands[i].logit;
         if (r <= cdf) return cands[i].id;

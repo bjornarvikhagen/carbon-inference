@@ -119,6 +119,7 @@ public:
     // Direct single-thread step execution (for deterministic unit tests without background thread)
     bool step_once();
 
+    size_t kv_token_capacity() const { return size_t(cfg_.num_kv_blocks) * KV_BLOCK_SIZE; }
     const ModelConfig& model_config() const { return weights_.config; }
     const Tokenizer& tokenizer() const { return tokenizer_; }
     EngineMetrics metrics() const;

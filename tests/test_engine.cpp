@@ -123,10 +123,13 @@ void test_tokenizer() {
     char path[] = "/tmp/carbon-template-XXXXXX";
     ASSERT_TRUE(mkdtemp(path), "Tokenizer temp directory");
     const std::filesystem::path dir(path);
-    std::ofstream(dir / "tokenizer.json") << R"({"model":{"vocab":{"x":0}}})";
+    std::ofstream(dir / "tokenizer.json")
+        << R"({"normalizer":{"type":"NFC"},"model":{"vocab":{"e":0,"Ã":1,"©":2}}})";
     std::ofstream(dir / "tokenizer_config.json")
         << R"({"chat_template":"You are Qwen, created by Alibaba Cloud. You are a helpful assistant."})";
     ASSERT_TRUE(tok.load_hf_json((dir / "tokenizer.json").string()), "Cannot load HF tokenizer");
+    ASSERT_TRUE(tok.encode("e\u0301") == tok.encode("é") && tok.decode(tok.encode("é")) == "é",
+                "HF tokenizer ignored NFC normalization");
     ASSERT_TRUE(tok.apply_chat_template({{"user", "Hi!"}}).starts_with("<|im_start|>system\nYou are Qwen,"),
                 "Missing HF default system message");
     ASSERT_TRUE(tok.apply_chat_template(msgs) == chat, "Explicit system message was overridden");
@@ -916,6 +919,13 @@ void test_http_and_sse_server() {
 
     auto models = raw_http_request(port, "GET", "/v1/models");
     ASSERT_TRUE(models.find("carbon-tiny") != std::string::npos, "GET /v1/models missing model");
+
+    // One more token than the pool can hold must not block later requests.
+    std::string large = "{\"prompt\":[4";
+    for (size_t i = 0; i < engine.kv_token_capacity(); ++i) large += ",4";
+    auto rejected = raw_http_request(port, "POST", "/v1/completions", large + "]}");
+    ASSERT_TRUE(rejected.find("400 Bad Request") != std::string::npos &&
+                rejected.find("KV cache capacity") != std::string::npos, "Oversized prompt was not rejected");
 
     // Non-streaming /v1/chat/completions
     auto chat_resp = raw_http_request(

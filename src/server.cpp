@@ -417,6 +417,14 @@ void HttpServer::handle_client(int client_fd) {
                 }
             }
 
+            if (prompt_ids.size() > engine_.kv_token_capacity()) {
+                send_json_response(client_fd, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"Prompt exceeds KV cache capacity\"}}",
+                                   req.keep_alive);
+                if (!req.keep_alive) break;
+                continue;
+            }
+
             const SamplingParams sp = parse_sampling_params(jbody);
             const bool stream = jbody["stream"].as_bool(false);
             const std::string model_id = engine_.model_config().model_name;
