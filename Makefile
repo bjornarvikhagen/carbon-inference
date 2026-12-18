@@ -22,7 +22,7 @@ BINARIES := \
 
 .PHONY: all clean test bench
 
-all: $(BINARIES) $(BUILD_DIR)/carbon-eval
+all: $(BINARIES) $(BUILD_DIR)/carbon-eval $(BUILD_DIR)/carbon-chat
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -65,3 +65,11 @@ clean:
 
 $(BUILD_DIR)/carbon-eval: $(CORE_OBJS) $(BUILD_DIR)/main_eval.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/carbon-chat: $(CORE_OBJS) $(BUILD_DIR)/main_chat.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+MODEL ?= models/qwen2.5-1.5b-instruct-mlx-4bit
+.PHONY: chat
+chat: $(BUILD_DIR)/carbon-chat
+	@$< "$(MODEL)"

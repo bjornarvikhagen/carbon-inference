@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     carbon::WeightDType dtype = carbon::WeightDType::AUTO;
     uint32_t prompt_len = 128;
     uint32_t gen_len = 128;
-    bool bench_http = true;
+    bool bench_http = true, sampling_bench = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "Invalid dtype, use auto, q4 or fp16\n"); return 1; }
         } else if (arg == "--prompt-len") prompt_len = static_cast<uint32_t>(std::stoul(next()));
         else if (arg == "--gen-len") gen_len = static_cast<uint32_t>(std::stoul(next()));
+        else if (arg == "--sampling") sampling_bench = true;
         else if (arg == "--no-http") bench_http = false;
     }
 
@@ -161,6 +162,36 @@ int main(int argc, char** argv) {
         sp.max_tokens = 8;
         sp.ignore_eos = true;
         engine.generate_from_tokens(std::vector<int32_t>(16, 10), sp);
+    }
+
+    if (sampling_bench) {
+        // Keep prompts shorter than one KV page so no run reuses a prefix.
+        std::printf("Eight clients, 8 prompt tokens and 64 outputs each. Trial 0 warms up each case.\n");
+        for (int trial = 0; trial <= 3; ++trial) {
+            for (auto [sampled, k] : {std::pair{0, 40}, {1, 40}, {8, 40}, {8, 0}}) {
+                std::vector<std::future<carbon::GenerationResult>> futures;
+                const double start = carbon::now_ms();
+                for (int i = 0; i < 8; ++i) {
+                    carbon::SamplingParams sp;
+                    sp.ignore_eos = true;
+                    sp.max_tokens = 64;
+                    sp.temperature = i < sampled ? 0.7f : 0;
+                    sp.top_k = k;
+                    sp.seed = 42 + i;
+                    futures.push_back(std::async(std::launch::async, [&engine, sp, i]() {
+                        return engine.generate_from_tokens({15, 400+i, 22, 33, 44, 55, 66, 77}, sp);
+                    }));
+                }
+                for (auto& f : futures)
+                    if (f.get().completion_tokens != 64)
+                        throw std::runtime_error("Incomplete sampling benchmark request");
+                std::printf("trial=%d sampled=%d k=%d rate=%.2f\n", trial, sampled, k,
+                            512000.0 / (carbon::now_ms() - start));
+                std::fflush(stdout);
+            }
+        }
+        engine.stop();
+        return 0;
     }
 
     // 1. Prompt Prefill Throughput Benchmark (simdgroup_matrix Hardware MMA)

@@ -1,6 +1,100 @@
 # Qwen2.5-1.5B-Instruct on Apple M3 Pro
 
-## Same checkpoint comparison
+## Single-stream results after GPU token feedback
+
+Carbon now queues one greedy decode step ahead within the current KV page. The GPU feeds the selected token directly into the next step while the CPU streams the previous result. For mixed GGUF projections, storing Q4_K query and key weights separately from Q6_K value weights reduced the resident weight allocation from 1,118.9 to 1,059.9 MiB.
+
+| Same checkpoint, aggregate decode tokens/s | Carbon | Reference | Carbon change |
+|---|---:|---:|---:|
+| GGUF Q4_K_M vs llama.cpp | 91.45 | 87.52 | +4.5% |
+| Affine Q4 Safetensors vs MLX-LM | 112.79 | 111.85 | +0.8% |
+
+Each pair ran in both orders on the M3 Pro with 512 prompt tokens and 128 generation steps. GGUF used two runs of five warmed trials each. Carbon averaged 90.94 and 91.96, llama.cpp 85.78 and 89.26. Safetensors used two runs of three trials each. Carbon averaged 112.76 and 112.82, MLX-LM 112.33 and 111.38. The MLX margin is within normal variation. The results apply to this checkpoint and machine. Carbon uses seeded token IDs. The other tools use their own prompts and timing conventions.
+
+A separate three-trial Carbon speed sweep measured the following aggregate rates. The single-stream numbers differ from the paired runs above. The earlier table below records the preceding implementation.
+
+| Checkpoint | Prefill 512 | Decode 1 | Decode 8 | Decode 32 |
+|---|---:|---:|---:|---:|
+| GGUF Q4_K_M | 1,276.2 | 90.3 | 476.5 | 823.4 |
+| Affine Q4 | 1,342.3 | 107.3 | 782.3 | 960.4 |
+
+**Streaming chat.** For a coding prompt asking for a Python interval merger, the affine model returned the same 128-token prefix through the local SSE API before and after GPU feedback. Decode increased from 101.83 to 112.84 tokens/s. Mean time to first token was 28.6 and 28.5 ms respectively. The test excluded model loading, disabled prefix caching and averaged three trials after warmup. The test measures delivery speed. It does not run the generated code.
+
+**Validation.** GGUF teacher-forced predictions and reported perplexity remained unchanged on both passages below. The tests also compare synchronous and pipelined greedy IDs across noncontiguous KV pages, override an input token and switch batches during lookahead.
+
+```bash
+make -j6
+gguf=models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+affine=models/qwen2.5-1.5b-instruct-mlx-4bit
+build/carbon-eval "$gguf" single auto 5
+llama-bench -m "$gguf" -p 0 -n 128 -d 512 -fa 1 -r 5
+build/carbon-eval "$affine" single auto 3
+python3 -m mlx_lm.benchmark --model "$affine" -p 512 -g 128 -b 1 -n 3
+# Repeat each pair in reverse order.
+python3 benchmarks/stream.py "$affine"
+```
+
+## Earlier Metal inference and sampling measurements (2026-12-18)
+
+On this M3 Pro, the biggest gain came from processing several tokens together. With the same Q4_K_M checkpoint, Carbon cut average time to first token for a 512-token prompt from 646 to 397 ms. It also processed 90% more generated tokens per second at batch 8 and 67% more at batch 32. This measurement preceded GPU token feedback and separate V projection.
+
+| Engine and checkpoint | Prefill 512 | Decode 1 | Decode 8 | Decode 32 |
+|---|---:|---:|---:|---:|
+| Carbon bf493e5, GGUF Q4_K_M | 793.1 | 73.0 | 247.1 | 506.3 |
+| Carbon updated, same GGUF | 1,288.5 | 83.4 | 468.9 | 844.6 |
+| llama.cpp 7b923e60a, same GGUF | 1,180.1 | 87.6 | 481.2 | 647.6 |
+| Carbon updated, MLX affine Q4 | 1,346.1 | 100.0 | 781.3 | 978.2 |
+| MLX fixed, same affine Q4 | 1,255.9 | 87.6 | 622.5 | 872.3 |
+| MLX-LM standard, same affine Q4 | 1,225.5 | 108.4 | 671.5 | 813.0 |
+
+All rates are tokens/s, averaged over three trials on the same machine, with engines run sequentially. Decode is aggregate across the batch. Single-stream tests use 512 prompt tokens and 128 generation steps. Batches 8 and 32 use 64 prompt tokens and 64 generation steps per sequence. The two weight files differ in quantization. Compare engines within each group.
+
+- Carbon and MLX fixed synchronize every step and use matching prompt IDs and greedy feedback. MLX-LM 0.32.2 with MLX 0.32.5 also ran its own benchmark with its usual scheduler.
+- llama-bench measures prompt processing and generation separately, starting generation at depth 512. llama-batched-bench uses independent prompts. Both use Metal flash attention and their own timing and token conventions. A separate earlier llama.cpp run gave 1,183, 87, 478 and 647 tokens/s.
+- The new kernels read Q4_K and Q6_K directly into SIMD matrix fragments. They avoid staging unpacked tiles in threadgroup memory and synchronizing on each 32-weight step. Single-row kernels now consume 32 weights per lane, sharing input sums for Q4_K and unpacking the high bits of four groups together for Q6_K. Two additional three-trial single-stream checks averaged 83.8 tokens/s combined. The MLX and llama.cpp reference runs preceded the final Carbon changes. The comparison does not isolate thermal or autotuning variation.
+
+### The 16-request slowdown
+
+A separate test isolated the effect of using a 16-row Metal kernel for 9–16 inputs. The old dispatch used a 32-row tile even when only 16 rows were needed. Both builds in this test already had the multi-row GGUF changes. Using the same speed harness with the batch list in `src/main_eval.cpp` set to `{16u}`, 64 prompt tokens and 64 decode steps per sequence, three trials averaged the following rates.
+
+| Checkpoint | 32-row kernel | 16-row kernel | Change |
+|---|---:|---:|---:|
+| MLX affine Q4 | 489.0 | 845.9 | +73% |
+| GGUF Q4_K_M | 427.3 | 621.9 | +46% |
+
+At 16 concurrent requests in the scheduler, end-to-end throughput on the affine model rose from 367 to 517 tokens/s in a single run per version. This includes prompt processing. The main comparison above uses other tile sizes.
+
+### Correctness and serving
+
+The old and updated GGUF builds agreed on all 249 English and 1,451 technical next-token predictions. Perplexity was unchanged to five decimals (10.49336 and 16.92705). On the affine checkpoint, Carbon and MLX matched 249/249 English predictions with perplexity 10.98371 and 10.99002 respectively. These small checks cover numerical behavior only. The test suite also compares Metal and NEON logits for partial tiles, including 13 and 25 rows, and for each row of a four-request batch.
+
+The scheduler and HTTP tests used the affine model before the sampling changes. A shared prefix of 512 tokens out of 520 reduced time to first token from 414 ms to 15 ms in one run. Eight local SSE clients received 512 completion tokens at 703 tokens/s before the 16-row change and 728 after it, with eight input tokens and 64 generated tokens each.
+
+### Sampling on the affine checkpoint
+
+Eight concurrent in-process requests used eight prompt tokens and 64 outputs each. Sampled requests used temperature 0.7 with seeds 42 through 49. The table averages three trials after warmup. The CPU control ran Metal inference and forced just the sampling step onto the CPU for non-greedy requests. Both versions kept greedy rows on the GPU. The earlier all-or-nothing implementation measured 645 tokens/s for the mixed batch in a separate run.
+
+| Workload | CPU sampling, tokens/s | Metal sampling, tokens/s |
+|---|---:|---:|
+| Eight greedy requests (control) | 741.2 | 725.1 |
+| One top-k 40, seven greedy | 683.1 | 713.6 |
+| Eight top-k 40 | 451.2 | 730.4 |
+| Eight temperature-only | 597.6 | 729.8 |
+
+The main improvement is for batches of sampled requests. The greedy control varied by about 2% between runs. The sampler tests compare Metal output to CPU draws using the same logits and include tied scores and CPU-only rows.
+
+### Reproduce the two comparisons
+
+Run from the repository root with llama-bench and llama-batched-bench on PATH and MLX-LM installed in the Python environment. Use a fresh output directory for each run.
+
+```bash
+python3 -B benchmarks/compare_gguf.py models/qwen2.5-1.5b-instruct-q4_k_m.gguf build/gguf-run
+bash benchmarks/compare.sh models/qwen2.5-1.5b-instruct-mlx-4bit build/mlx-run
+build/carbon-bench --backend metal --model models/qwen2.5-1.5b-instruct-mlx-4bit --dtype auto --prompt-len 64 --gen-len 64
+build/carbon-bench --backend metal --model models/qwen2.5-1.5b-instruct-mlx-4bit --sampling
+```
+
+## Earlier same-checkpoint comparison
 
 Carbon ran the MLX affine 4-bit group-64 checkpoint directly. On this 14-core M3 Pro GPU, Carbon led both comparisons on prefill and batches of 8 and 32. For one stream, Carbon led in the synchronized test and MLX-LM had a small lead in the average of its standard benchmark.
 

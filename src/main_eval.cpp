@@ -15,7 +15,7 @@ struct Batch {
     Batch(uint32_t n, uint32_t length) : count(n), stride((length + 15) / 16), pages(n * stride), meta(n) {
         std::iota(pages.begin(), pages.end(), 0);
     }
-    void run(ComputeBackend& gpu, uint32_t start, uint32_t len, bool last, bool score = false) {
+    void run(ComputeBackend& gpu, uint32_t start, uint32_t len, bool last, bool score = false, uint32_t remaining = 0) {
         if (!len || ids.size() != size_t(count) * len || start + len > stride * 16)
             throw std::runtime_error("Invalid batch or KV page range");
         pos.resize(ids.size());
@@ -35,6 +35,10 @@ struct Batch {
             ids.data(), pos.data(),   slots.data(),           uint32_t(ids.size()), meta.data(),
             count,      pages.data(), uint32_t(pages.size()), indices.data(),       uint32_t(indices.size()),
             !score};
+        if (remaining && count == 1) {
+            in.stream_id = 1;
+            in.more_decode_steps = remaining > 1;
+        }
         gpu.forward(in, output.data());
     }
 };
@@ -87,7 +91,7 @@ static void evaluate(ComputeBackend& gpu, const ModelConfig& cfg, const Tokenize
 
 int main(int argc, char** argv) try {
     if (argc < 3 || argc > 5) {
-        fprintf(stderr, "Usage: carbon-eval MODEL {speed|context|TEXT_FILE} [auto|q4|fp16] [trials]\n");
+        fprintf(stderr, "Usage: carbon-eval MODEL {speed|single|context|TEXT_FILE} [auto|q4|fp16] [trials]\n");
         return 1;
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -107,7 +111,7 @@ int main(int argc, char** argv) try {
     auto gpu = create_metal_backend();
     if (!gpu) throw std::runtime_error("Metal unavailable");
     auto& cfg = weights.config;
-    uint32_t capacity = mode == "speed" ? 4096 : std::min(32768u, cfg.max_seq_len);
+    uint32_t capacity = (mode == "speed" || mode == "single") ? 4096 : std::min(32768u, cfg.max_seq_len);
     if (!cfg.vocab_size || !capacity) throw std::runtime_error("Empty vocabulary or context");
     if (mode == "context" && capacity < 576) throw std::runtime_error("Need 576 context tokens");
     gpu->init(weights, (capacity + 15) / 16, 512, 64);
@@ -136,7 +140,7 @@ int main(int argc, char** argv) try {
         const double mid = now_ms();
         for (uint32_t j = 0; j < gen; j++) {
             b.ids = b.output;
-            b.run(*gpu, prompt + j, 1, true);
+            b.run(*gpu, prompt + j, 1, true, false, gen - j);
         }
         const double end = now_ms();
         auto mem = get_process_memory();
@@ -146,7 +150,7 @@ int main(int argc, char** argv) try {
                    trial, n, prompt, gen, 1000. * n * prompt / (mid - start), 1000. * n * gen / (end - mid),
                    mid - start, mem.rss_bytes / 1048576., mem.peak_rss_bytes / 1048576.);
     };
-    if (mode == "speed" || mode == "context") {
+    if (mode == "speed" || mode == "single" || mode == "context") {
         measure(1, 16, 4, 0);
         if (mode == "context") {
             measure(1, 512, 4, 0);
@@ -156,6 +160,7 @@ int main(int argc, char** argv) try {
                         measure(1, depth, 64, i);
         } else {
             for (uint32_t n : {1u, 8u, 32u}) {
+                if (mode == "single" && n > 1) break;
                 measure(n, n == 1 ? 512 : 64, 4, 0);
                 for (int i = 1; i <= trials; ++i)
                     measure(n, n == 1 ? 512 : 64, n == 1 ? 128 : 64, i);

@@ -2,6 +2,17 @@
 
 A zero-dependency, low-level C++20 / Objective-C++20 / Metal 3 LLM inference serving engine built from scratch for Apple Silicon unified memory. Optimized for both single-stream decode latency and high-concurrency aggregate tokens/sec across **Llama 3**, **Qwen 2.5**, and **Qwen 3** models.
 
+## Local chat
+
+With the Qwen checkpoint below installed, run `make chat`. Type `/reset` for a new conversation or `/quit` to exit. The command builds the Metal client, loads the model once, streams responses and reuses cached history across turns. It also accepts a GGUF path or a single question.
+
+```bash
+make chat MODEL=models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+build/carbon-chat models/qwen2.5-1.5b-instruct-mlx-4bit "Write a Python function to merge overlapping intervals."
+```
+
+The client uses greedy decoding, a 1 GiB KV budget and a limit of 1,024 output tokens per turn.
+
 ## Run a 4-bit MLX checkpoint
 
 Carbon can run [Qwen2.5-1.5B-Instruct-4bit](https://huggingface.co/mlx-community/Qwen2.5-1.5B-Instruct-4bit/tree/8b403126fc14f14cfc99bb4cfa72ecbc129ea677) directly with Metal. Place the complete checkpoint in the directory below, including its configuration and tokenizer.
@@ -14,9 +25,9 @@ build/carbon-eval "$model" speed auto 3
 build/carbon-serve --model "$model" --dtype auto --port 8080
 ```
 
-Use `--dtype auto` for this format. Carbon preserves the original 4-bit codes and FP16 scale and bias per group of 64. Packed matrices need complete 8×64 tiles. Other quantized Safetensors layouts and conversion from affine Q4 to GGUF are unsupported. The Metal backend checks the GPU matrix layout before enabling the optimized kernels. A CPU reference is available via `--backend neon`.
+Here “MLX” describes how the checkpoint stores its weights. Carbon loads the Safetensors files directly and runs its own Metal kernels. The server does not need Python or MLX. Use `--dtype auto` for this format. Carbon preserves the original 4-bit codes and FP16 scale and bias per group of 64. Packed matrices need complete 8×64 tiles. Other quantized Safetensors layouts and conversion from affine Q4 to GGUF are unsupported. The Metal backend checks the GPU matrix layout before enabling the optimized kernels. A CPU reference is available via `--backend neon`.
 
-[See the M3 Pro comparison with MLX](BENCHMARKS.md) for measured results and rerun instructions.
+[See the M3 Pro comparisons with MLX and llama.cpp](BENCHMARKS.md) for measured results and rerun instructions.
 
 ## Architecture Highlights
 
@@ -59,11 +70,11 @@ Use `--dtype auto` for this format. Carbon preserves the original 4-bit codes an
 
 ### Choosing weight precision
 
-- `--dtype auto` is the real-model default. It preserves GGUF Q4_K and Q6_K blocks and repacks Q4_0 without changing its values. It expands projections that combine different formats, Q8_0, and floating-point inputs to FP16. The synthetic presets default to Q4_G32.
+- `--dtype auto` is the real-model default. It preserves GGUF Q4_K and Q6_K blocks and repacks Q4_0 without changing its values. When Q and K use Q4_K and V uses Q6_K, Carbon projects V separately. Other mixed projections, Q8_0 and floating-point inputs expand to FP16. The synthetic presets default to Q4_G32.
 - `--dtype q4` converts weights to symmetric Q4_G32. For this mode, start from a floating-point model when possible. Requantizing Q4_K_M changes both asymmetric scales and higher-precision tensors.
 - `--dtype fp16` expands all matrices to FP16. This uses more memory and cannot recover information discarded by a quantized checkpoint.
 
-The affine Q4 path uses separate single-row and batched kernels. For GGUF and symmetric Q4, the Metal backend times eligible kernels on first use with separate scratch buffers. It caches the fastest candidate by precision, operation, matrix dimensions and batch-size bucket for the lifetime of the backend. Set `CARBON_TRACE_TUNING=1` to print the choices. First-use latency includes pipeline specialization and timing. The fixed-batch benchmark warms these paths before measuring them.
+Affine Q4 and native GGUF Q4_K/Q6_K share register-tiled Metal kernels for multi-row projections when the GPU layout check passes and output widths are multiples of eight. The GGUF kernels read the original blocks directly. Single-row GGUF, fallback shapes and symmetric Q4 use separate kernels. Where multiple candidates are available, the Metal backend times them on first use with separate scratch buffers. It caches the fastest candidate by precision, operation, matrix dimensions and batch-size bucket for the lifetime of the backend. Set `CARBON_TRACE_TUNING=1` to print the choices. First-use latency includes pipeline specialization and timing. The fixed-batch benchmark warms these paths before measuring them.
 
 ```bash
 model=models/qwen2.5-1.5b-instruct-q4_k_m.gguf
@@ -72,6 +83,24 @@ build/carbon-eval "$model" context auto 1
 build/carbon-eval "$model" tests/sample.txt auto
 build/carbon-bench --backend metal --model "$model" --prompt-len 64 --gen-len 64
 ```
+
+### Sampling and mixed batches
+
+On Metal, each request can independently use greedy decoding, unrestricted temperature sampling or explicit top-k sampling with k up to 64. The latter also supports top-p and min-p filtering. The GPU selects candidates in 256-token blocks and revisits only the winning block for each additional ranked token. Unrestricted temperature sampling draws from a cumulative distribution in token-ID order.
+
+Repetition penalties, larger top-k values and top-p/min-p without an explicit top-k use the CPU sampler. Other requests in the same batch keep their GPU path. Models with vocabularies larger than 262,144 use CPU sampling for non-greedy requests. Tied top-k logits now prefer smaller token IDs. Floating-point reductions and this tie rule can change seeded outputs compared with older versions.
+
+Run the in-process sampling benchmark with eight concurrent clients, 8 prompt tokens and 64 generated tokens each.
+
+```bash
+build/carbon-bench --backend metal --model models/qwen2.5-1.5b-instruct-mlx-4bit --sampling
+```
+
+### Evaluation details
+
+For a single greedy stream, Metal queues the next step directly from the current GPU token ID while the CPU delivers the current result. Lookahead stops at KV page boundaries. Cancellation or a changed batch can waste at most one queued step. Explicit sampling and multi-request batches continue to run one step at a time.
+
+Run `build/carbon-eval "$model" single auto 5` for a 512-token prompt and 128 decode steps. Run `python3 benchmarks/stream.py "$model"` to measure time to first token and decode speed through the local streaming chat API. The latter starts and stops a temporary server and checks that the greedy response repeats.
 
 The context test reserves 64 positions for decoding and skips depths beyond the model limit. The text test prints input token IDs, teacher-forced predictions, perplexity and a greedy chat answer. The server exposes current and peak process RSS in MiB at `/metrics`. The Metal KV allocation is reported separately by `carbon-eval`.
 

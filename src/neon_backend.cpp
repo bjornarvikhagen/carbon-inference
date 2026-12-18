@@ -212,7 +212,6 @@ public:
         const uint32_t H = cfg_.hidden_dim;
         const uint32_t QDim = cfg_.q_dim();
         const uint32_t KVDim = cfg_.kv_dim();
-        const uint32_t QKVDim = cfg_.qkv_dim();
         const uint32_t InterDim = cfg_.intermediate_dim;
         const float* inv_freq = weights_->rope_inv_freq.as<float>();
 
@@ -242,14 +241,19 @@ public:
             const auto& lw = weights_->layers[l];
 
             rmsnorm_batch(act_x_.data(), lw.attn_norm.as<float>(), act_norm_.data(), M, H, cfg_.rms_norm_eps);
-            linear_batch(act_norm_.data(), lw.w_qkv, cfg_.has_qkv_bias ? lw.b_qkv.as<float>() : nullptr,
-                         nullptr, act_qkv_.data(), M, QKVDim, H);
+            const float* bias = cfg_.has_qkv_bias ? lw.b_qkv.as<float>() : nullptr;
+            uint32_t stride = lw.w_qkv.rows;
+            linear_batch(act_norm_.data(), lw.w_qkv, bias, nullptr, act_qkv_.data(), M, stride, H);
+            float* separate_v = act_qkv_.data() + size_t(M)*stride;
+            if (lw.w_v.rows)
+                linear_batch(act_norm_.data(), lw.w_v, bias ? bias+stride : nullptr,
+                             nullptr, separate_v, M, KVDim, H);
 
             // RoPE + optional QK-Norm + Paged KV Scatter
             const float* q_nw = cfg_.has_qk_norm ? lw.q_norm.as<float>() : nullptr;
             const float* k_nw = cfg_.has_qk_norm ? lw.k_norm.as<float>() : nullptr;
             for (uint32_t m = 0; m < M; ++m) {
-                const float* qkv_m = act_qkv_.data() + static_cast<size_t>(m) * QKVDim;
+                const float* qkv_m = act_qkv_.data() + static_cast<size_t>(m) * stride;
                 float* q_m = act_q_.data() + static_cast<size_t>(m) * QDim;
                 const int32_t slot = input.kv_slots[m];
                 const float pos = static_cast<float>(input.positions[m]);
@@ -258,7 +262,7 @@ public:
                 uint16_t* vc_slot = v_cache_[l].data() + static_cast<size_t>(slot) * KVDim;
 
                 // Scatter V
-                const float* v_src = qkv_m + QDim + KVDim;
+                const float* v_src = lw.w_v.rows ? separate_v + size_t(m)*KVDim : qkv_m + QDim + KVDim;
                 for (uint32_t i = 0; i < KVDim; ++i) {
                     vc_slot[i] = fp32_to_fp16(v_src[i]);
                 }
@@ -341,8 +345,9 @@ public:
             linear_batch(act_final_norm_.data(), head_w, nullptr, nullptr,
                          logits_fp32_.data(), ML, cfg_.vocab_size, H);
 
-            if (input.greedy_only && out_greedy_ids != nullptr) {
+            if ((input.greedy_only || input.sampling) && out_greedy_ids != nullptr) {
                 for (uint32_t m = 0; m < ML; ++m) {
+                    if (input.sampling && !input.sampling[m].k) continue;
                     const float* row = logits_fp32_.data() + static_cast<size_t>(m) * cfg_.vocab_size;
                     float best_v = row[0];
                     int32_t best_id = 0;

@@ -58,7 +58,8 @@ InferenceEngine::InferenceEngine(
     batch_kv_slots_.reserve(cfg_.max_batch_tokens);
     batch_seq_meta_.reserve(cfg_.max_concurrent_seqs);
     batch_logit_indices_.reserve(cfg_.max_concurrent_seqs);
-    batch_greedy_out_.reserve(cfg_.max_concurrent_seqs);
+    batch_sampling_.reserve(cfg_.max_concurrent_seqs);
+    batch_output_ids_.reserve(cfg_.max_concurrent_seqs);
     logits_scratch_.resize(mcfg.vocab_size);
     recent_window_start_ms_ = now_ms();
 }
@@ -296,7 +297,10 @@ bool InferenceEngine::step_once() {
     std::vector<EmittingSeq> emitting;
     emitting.reserve(running_seqs_.size());
 
-    bool greedy_only = true;
+    batch_sampling_.clear();
+    const uint32_t vocab = weights_.config.vocab_size;
+    const uint32_t max_k = std::min(backend_->max_device_top_k(), vocab);
+    bool greedy_only = true, need_ids = false;
     uint32_t remaining_budget = cfg_.max_batch_tokens;
 
     auto get_seq_token_at = [](const SequenceState& s, uint32_t pos) -> int32_t {
@@ -384,13 +388,27 @@ bool InferenceEngine::step_once() {
 
         // Emit logits ONLY if prompt prefill is complete (or already decoding)!
         if (seq.num_computed_tokens >= seq.prompt_tokens.size()) {
-            uint32_t row = static_cast<uint32_t>(batch_logit_indices_.size());
+            uint32_t logit_row = static_cast<uint32_t>(batch_logit_indices_.size());
             batch_logit_indices_.push_back(q_start + static_cast<int32_t>(q_len) - 1);
-            emitting.push_back({&seq, row});
+            emitting.push_back({&seq, logit_row});
 
-            if (seq.sampling.temperature > 1e-5f || std::fabs(seq.sampling.repetition_penalty - 1.0f) > 1e-5f) {
-                greedy_only = false;
+            const auto& sp = seq.sampling;
+            RowSampling row;
+            if (std::fabs(sp.repetition_penalty - 1.0f) <= 1e-5f) {
+                if (sp.temperature <= 1e-5f) {
+                    row.k = 1;
+                } else if (max_k) {
+                    const bool full = (sp.top_k <= 0 || uint32_t(sp.top_k) >= vocab) &&
+                                      sp.top_p >= 0.9999f && sp.min_p <= 0;
+                    if (full || (sp.top_k > 0 && uint32_t(sp.top_k) <= max_k)) {
+                        row = {full ? RowSampling::full_distribution : uint32_t(sp.top_k),
+                               1.0f / sp.temperature, sp.top_p, sp.min_p, next_uniform01(seq.rng_state)};
+                    }
+                }
             }
+            batch_sampling_.push_back(row);
+            greedy_only &= row.k == 1;
+            need_ids |= row.k != 0;
         }
     }
 
@@ -398,7 +416,7 @@ bool InferenceEngine::step_once() {
 
     // 3. Execute Unified Ragged Forward Pass on Backend (Metal 3 GPU or ARM NEON)
     const double step_t0 = now_ms();
-    batch_greedy_out_.resize(batch_logit_indices_.size());
+    batch_output_ids_.resize(batch_logit_indices_.size());
 
     RaggedBatchInput inp;
     inp.token_ids = batch_token_ids_.data();
@@ -413,7 +431,14 @@ bool InferenceEngine::step_once() {
     inp.num_logit_tokens = static_cast<uint32_t>(batch_logit_indices_.size());
     inp.greedy_only = greedy_only;
 
-    backend_->forward(inp, greedy_only ? batch_greedy_out_.data() : nullptr);
+    if (!greedy_only && need_ids) inp.sampling = batch_sampling_.data();
+    if (greedy_only && emitting.size() == 1 && inp.total_tokens == 1) {
+        const auto& seq = *emitting.front().seq;
+        inp.stream_id = seq.id;
+        inp.more_decode_steps = seq.generated_tokens.size() + 1 < seq.sampling.max_tokens &&
+                                seq.num_computed_tokens + 1 < weights_.config.max_seq_len;
+    }
+    backend_->forward(inp, need_ids ? batch_output_ids_.data() : nullptr);
     const double step_t1 = now_ms();
 
     // 4. Sample Tokens & Stream SSE Chunks
@@ -433,8 +458,8 @@ bool InferenceEngine::step_once() {
 
     for (const auto& em : emitting) {
         SequenceState& seq = *em.seq;
-        const int32_t next_tok = greedy_only
-                                     ? batch_greedy_out_[em.logit_row]
+        const int32_t next_tok = batch_sampling_[em.logit_row].k != 0
+                                     ? batch_output_ids_[em.logit_row]
                                      : sample_token(seq, em.logit_row);
 
         if (seq.first_token_ms == 0.0) {
@@ -587,7 +612,7 @@ int32_t InferenceEngine::sample_token(SequenceState& seq, uint32_t logit_row_idx
     for (uint32_t i = 0; i < V; ++i) {
         cands[i] = {logits[i], static_cast<int32_t>(i)};
     }
-    auto cmp = [](const Cand& a, const Cand& b) { return a.logit > b.logit; };
+    auto cmp = [](const Cand& a, const Cand& b) { return a.logit == b.logit ? a.id < b.id : a.logit > b.logit; };
     if (static_cast<uint32_t>(k) < V) {
         std::nth_element(cands.begin(), cands.begin() + k, cands.end(), cmp);
         cands.resize(static_cast<size_t>(k));

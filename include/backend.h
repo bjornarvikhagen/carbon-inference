@@ -15,6 +15,14 @@ struct SequenceAttnMeta {
     int32_t block_table_offset = 0; // Offset into flat block_tables array
 };
 
+// Per output row. Zero leaves sampling to the CPU, one selects argmax.
+// The scheduler supplies a single draw from the request's seeded RNG.
+struct RowSampling {
+    static constexpr uint32_t full_distribution = UINT32_MAX;
+    uint32_t k = 0;
+    float inv_temp = 1, top_p = 1, min_p = 0, uniform = 0;
+};
+
 struct RaggedBatchInput {
     // Per-token ragged arrays of length `total_tokens`
     const int32_t* token_ids = nullptr;
@@ -36,6 +44,11 @@ struct RaggedBatchInput {
 
     // Fast path flag: true when every logit token uses pure greedy argmax (no temp / penalties)
     bool greedy_only = false;
+    const RowSampling* sampling = nullptr;  // Optional [num_logit_tokens] for mixed batches
+    // Opt in only for ID-only, single-stream greedy decode on a private
+    // writable KV page. The backend may fill the next slot before returning.
+    uint64_t stream_id = 0;
+    bool more_decode_steps = false;
 };
 
 struct BackendInfo {
@@ -61,9 +74,14 @@ public:
         uint32_t max_batch_tokens,
         uint32_t max_seqs) = 0;
 
+    // A nonzero sampling limit also supports full distribution sampling.
+    // All backends support greedy selection regardless of this limit.
+    virtual uint32_t max_device_top_k() const { return 0; }
+
     // Execute full Transformer forward pass for a ragged batch.
     // - If input.greedy_only == true: fills `out_greedy_ids[0 .. num_logit_tokens-1]` directly via on-GPU ArgMax!
-    // - Otherwise: populates unified-memory logits pointer accessible via `logits_fp16_ptr()` (or `read_logits_fp32`).
+    // - With sampling: fills IDs for rows with k > 0. Logits remain readable for CPU rows.
+    // - Otherwise: produces logits only.
     virtual void forward(
         const RaggedBatchInput& input,
         int32_t* out_greedy_ids) = 0;

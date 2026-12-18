@@ -165,7 +165,8 @@ private:
     std::vector<SequenceAttnMeta> batch_seq_meta_;
     std::vector<int32_t> batch_block_tables_;
     std::vector<int32_t> batch_logit_indices_;
-    std::vector<int32_t> batch_greedy_out_;
+    std::vector<int32_t> batch_output_ids_;
+    std::vector<RowSampling> batch_sampling_;
     std::vector<float> logits_scratch_;
 
     // Metrics counters

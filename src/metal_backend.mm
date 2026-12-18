@@ -20,6 +20,7 @@ struct LayerGPUBuffers {
     id<MTLBuffer> w_qkv_data = nil;
     id<MTLBuffer> w_qkv_scales = nil;
     id<MTLBuffer> b_qkv = nil;
+    id<MTLBuffer> w_v = nil, b_v = nil;
     id<MTLBuffer> q_norm = nil;
     id<MTLBuffer> k_norm = nil;
 
@@ -67,6 +68,8 @@ public:
         compile_pipelines();
     }
 
+    ~MetalBackend() override { [pending_ waitUntilCompleted]; }
+
     BackendInfo info() const override {
         BackendInfo bi;
         bi.name = "metal";
@@ -81,6 +84,7 @@ public:
         uint32_t num_kv_blocks,
         uint32_t max_batch_tokens,
         uint32_t max_seqs) override {
+        drain_pending();
         cfg_ = weights.config;
         if (!cfg_.num_q_heads || !cfg_.num_kv_heads || cfg_.num_q_heads % cfg_.num_kv_heads ||
             !cfg_.head_dim || cfg_.head_dim > 256 || cfg_.head_dim % 4 || cfg_.hidden_dim % 32 ||
@@ -96,7 +100,7 @@ public:
         bool uses_affine = affine(weights.tok_embeddings) || (!weights.lm_head_tied && affine(weights.lm_head));
         for (const auto& l : weights.layers)
             uses_affine |= affine(l.w_qkv) || affine(l.w_o) || affine(l.w_gate_up) || affine(l.w_down);
-        register_tiles_ = (uses_affine || cfg_.head_dim == 128) && check_fragment_layout();
+        register_tiles_ = check_fragment_layout();
         if (uses_affine && !register_tiles_)
             throw std::runtime_error("Unsupported Metal SIMD layout for affine Q4. Use --backend neon.");
 
@@ -135,6 +139,18 @@ public:
             auto& dst = layers_[l];
             dst.attn_norm = wrap_aligned_nocopy(device_, src.attn_norm);
             dst.qkv = src.w_qkv.dtype;
+            dst.w_v = wrap_aligned_nocopy(device_, src.w_v.data);
+            dst.b_v = nil;
+            if (src.w_v.rows) {
+                if (src.w_v.dtype != WeightDType::Q6_K || !dst.w_v)
+                    throw std::runtime_error("Expected native Q6_K for separate V");
+                if (cfg_.has_qkv_bias) {
+                    dst.b_v = [device_ newBufferWithBytes:src.b_qkv.as<float>() + src.w_qkv.rows
+                                                   length:cfg_.kv_dim()*sizeof(float)
+                                                  options:MTLResourceStorageModeShared];
+                    if (!dst.b_v) throw std::runtime_error("Cannot allocate V bias");
+                }
+            }
             dst.w_qkv_data = wrap_aligned_nocopy(device_, src.w_qkv.data);
             dst.w_qkv_scales = wrap_aligned_nocopy(device_, src.w_qkv.scales);
             if (cfg_.has_qkv_bias) {
@@ -202,11 +218,97 @@ public:
         buf_block_tables_ = [device_ newBufferWithLength:max_block_table_entries * sizeof(int32_t)
                                                  options:MTLResourceStorageModeShared];
         buf_logit_indices_ = [device_ newBufferWithLength:max_seqs_ * sizeof(int32_t) options:MTLResourceStorageModeShared];
+        static_assert(sizeof(RowSampling) == 20);
+        if (max_device_top_k() != 0) {
+            buf_sampling_ = [device_ newBufferWithLength:size_t(max_seqs_) * sizeof(RowSampling)
+                                                options:MTLResourceStorageModeShared];
+            buf_candidates_ = [device_ newBufferWithLength:size_t(max_seqs_) * ((cfg_.vocab_size + 255) / 256) * 12
+                                                  options:MTLResourceStorageModePrivate];
+            if (!buf_sampling_ || !buf_candidates_) throw std::runtime_error("No Metal sampling scratch");
+        }
+        next_id_ = [device_ newBufferWithLength:max_seqs_ * sizeof(int32_t) options:MTLResourceStorageModeShared];
         buf_greedy_out_ = [device_ newBufferWithLength:max_seqs_ * sizeof(int32_t) options:MTLResourceStorageModeShared];
+        if (!next_id_ || !buf_greedy_out_) throw std::runtime_error("Cannot allocate token feedback buffers");
+    }
+
+    uint32_t max_device_top_k() const override {
+        return cfg_.vocab_size <= 1024 * 256 ? 64 : 0;
     }
 
     void forward(const RaggedBatchInput& input, int32_t* out_greedy_ids) override {
-        if (input.total_tokens == 0) return;
+        @autoreleasepool {
+            const bool solo = input.stream_id && out_greedy_ids && input.greedy_only && !input.sampling &&
+                input.total_tokens == 1 && input.num_seqs == 1 && input.num_logit_tokens == 1 &&
+                input.seq_meta[0].q_start == 0 && input.seq_meta[0].q_len == 1 &&
+                input.seq_meta[0].block_table_offset == 0 && input.logit_token_indices[0] == 0 &&
+                input.positions[0] >= 0 && uint32_t(input.positions[0]) < cfg_.max_seq_len &&
+                input.positions[0] == input.seq_meta[0].kv_len - 1 &&
+                uint32_t(input.positions[0]) / KV_BLOCK_SIZE < input.total_block_table_entries &&
+                input.kv_slots[0] >= 0 &&
+                input.kv_slots[0] % KV_BLOCK_SIZE == input.positions[0] % KV_BLOCK_SIZE;
+            const bool hit = pending_ && solo && input.stream_id == pending_stream_ &&
+                input.positions[0] == pending_pos_ && input.kv_slots[0] == pending_slot_ &&
+                input.token_ids[0] == pending_token_ && input.total_block_table_entries == pending_pages_ &&
+                !std::memcmp(input.block_tables, buf_block_tables_.contents, pending_pages_ * sizeof(int32_t));
+            if (!hit) drain_pending();
+            if (input.total_tokens == 0) return;
+
+            // A command already in flight produces this step's token. Its
+            // successor reads that ID directly on the same serial Metal queue.
+            auto current = hit ? pending_ : submit(input, nil, buf_greedy_out_, out_greedy_ids != nullptr);
+            pending_ = nil;
+            auto output = buf_greedy_out_;
+            try {
+                // Never allocate or cross a KV page in advance. A cancellation
+                // or batch change simply drains the unused step before reuse.
+                if (solo && input.more_decode_steps && uint32_t(input.positions[0]) + 1 < cfg_.max_seq_len &&
+                    (input.positions[0] + 1) % KV_BLOCK_SIZE != 0) {
+                    auto next = input;
+                    auto meta = input.seq_meta[0];
+                    ++meta.kv_len;
+                    pending_stream_ = input.stream_id;
+                    pending_pos_ = input.positions[0] + 1;
+                    pending_slot_ = input.kv_slots[0] + 1;
+                    pending_pages_ = input.total_block_table_entries;
+                    next.seq_meta = &meta;
+                    next.positions = &pending_pos_;
+                    next.kv_slots = &pending_slot_;
+                    pending_ = submit(next, output, next_id_, true);
+                    buf_greedy_out_ = next_id_;
+                    next_id_ = output;
+                }
+            } catch (...) {
+                [current waitUntilCompleted];
+                throw;
+            }
+            wait_for(current);
+            if (input.num_logit_tokens && (input.greedy_only || input.sampling) && out_greedy_ids) {
+                std::memcpy(out_greedy_ids, output.contents, input.num_logit_tokens * sizeof(int32_t));
+                if (pending_) pending_token_ = out_greedy_ids[0];
+            }
+        }
+    }
+
+private:
+    id<MTLCommandBuffer> pending_ = nil;
+    id<MTLBuffer> next_id_ = nil;
+    uint64_t pending_stream_ = 0;
+    uint32_t pending_pages_ = 0;
+    int32_t pending_pos_ = 0, pending_slot_ = 0, pending_token_ = 0;
+
+    static void wait_for(id<MTLCommandBuffer> cmd) {
+        [cmd waitUntilCompleted];
+        if (cmd.error) throw std::runtime_error([[cmd.error localizedDescription] UTF8String]);
+    }
+
+    void drain_pending() {
+        auto cmd = pending_;
+        pending_ = nil;
+        if (cmd) wait_for(cmd);
+    }
+
+    id<MTLCommandBuffer> submit(const RaggedBatchInput& input, id<MTLBuffer> feedback,
+                                id<MTLBuffer> output, bool want_ids) {
         if (input.total_tokens > max_batch_tokens_) {
             throw std::runtime_error("RaggedBatchInput.total_tokens exceeds max_batch_tokens");
         }
@@ -220,18 +322,38 @@ public:
             max_block_table_entries_ = input.total_block_table_entries * 2;
         }
 
-        // Populate tiny unified-memory step metadata (< 2 microseconds)
-        std::memcpy([buf_tokens_ contents], input.token_ids, input.total_tokens * sizeof(int32_t));
-        std::memcpy([buf_positions_ contents], input.positions, input.total_tokens * sizeof(int32_t));
-        std::memcpy([buf_kv_slots_ contents], input.kv_slots, input.total_tokens * sizeof(int32_t));
-        std::memcpy([buf_seq_meta_ contents], input.seq_meta, input.num_seqs * sizeof(SequenceAttnMeta));
-        if (input.total_block_table_entries > 0) {
-            std::memcpy([buf_block_tables_ contents], input.block_tables,
-                        input.total_block_table_entries * sizeof(int32_t));
+        const bool use_blocks = max_device_top_k() != 0 &&
+            (input.sampling || (input.greedy_only && cfg_.vocab_size >= 32768));
+        if (input.sampling) {
+            for (uint32_t i = 0; i < input.num_logit_tokens; ++i) {
+                const uint32_t k = input.sampling[i].k;
+                if (k > 1 && !(use_blocks && k == RowSampling::full_distribution) &&
+                    k > std::min(max_device_top_k(), cfg_.vocab_size))
+                    throw std::runtime_error("Unsupported Metal top-k");
+            }
+            if (use_blocks)
+                std::memcpy(buf_sampling_.contents, input.sampling, input.num_logit_tokens * sizeof(RowSampling));
         }
-        if (input.num_logit_tokens > 0) {
-            std::memcpy([buf_logit_indices_ contents], input.logit_token_indices,
-                        input.num_logit_tokens * sizeof(int32_t));
+
+        // Feedback steps reuse the immutable page table, sampling and
+        // gather indices. Metal copies their changing metadata at encode time.
+        if (!feedback) {
+            if (use_blocks && !input.sampling)
+                std::fill_n(static_cast<RowSampling*>(buf_sampling_.contents), input.num_logit_tokens, RowSampling{1});
+
+            // Populate tiny unified-memory step metadata (< 2 microseconds)
+            std::memcpy([buf_tokens_ contents], input.token_ids, input.total_tokens * sizeof(int32_t));
+            std::memcpy([buf_positions_ contents], input.positions, input.total_tokens * sizeof(int32_t));
+            std::memcpy([buf_kv_slots_ contents], input.kv_slots, input.total_tokens * sizeof(int32_t));
+            std::memcpy([buf_seq_meta_ contents], input.seq_meta, input.num_seqs * sizeof(SequenceAttnMeta));
+            if (input.total_block_table_entries > 0) {
+                std::memcpy([buf_block_tables_ contents], input.block_tables,
+                            input.total_block_table_entries * sizeof(int32_t));
+            }
+            if (input.num_logit_tokens > 0) {
+                std::memcpy([buf_logit_indices_ contents], input.logit_token_indices,
+                            input.num_logit_tokens * sizeof(int32_t));
+            }
         }
 
         // Inspect batch shape once on CPU to choose optimal attention dispatch strategy
@@ -265,7 +387,7 @@ public:
             // 1. Token Embedding Lookup
             if (is_k_quant(emb_dtype_)) {
                 [enc setComputePipelineState:k_pipeline(emb_dtype_, false, Embedding)];
-                [enc setBuffer:buf_tokens_ offset:0 atIndex:0];
+                [enc setBuffer:(feedback ?: buf_tokens_) offset:0 atIndex:0];
                 [enc setBuffer:emb_data_ offset:0 atIndex:1];
                 [enc setBuffer:act_x_ offset:0 atIndex:2];
                 [enc setBytes:&H length:sizeof(uint32_t) atIndex:3];
@@ -273,7 +395,7 @@ public:
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             } else if (emb_dtype_ == WeightDType::FP16) {
                 [enc setComputePipelineState:pso_emb_fp16_];
-                [enc setBuffer:buf_tokens_ offset:0 atIndex:0];
+                [enc setBuffer:(feedback ?: buf_tokens_) offset:0 atIndex:0];
                 [enc setBuffer:emb_data_ offset:0 atIndex:1];
                 [enc setBuffer:act_x_ offset:0 atIndex:2];
                 [enc setBytes:&H length:sizeof(uint32_t) atIndex:3];
@@ -284,7 +406,7 @@ public:
             } else {
                 bool affine = emb_dtype_ == WeightDType::Q4_A64;
                 [enc setComputePipelineState:(affine ? pso_affine_embedding_ : pso_emb_q4_)];
-                [enc setBuffer:buf_tokens_ offset:0 atIndex:0];
+                [enc setBuffer:(feedback ?: buf_tokens_) offset:0 atIndex:0];
                 [enc setBuffer:emb_data_ offset:0 atIndex:1];
                 [enc setBuffer:emb_scales_ offset:0 atIndex:2];
                 [enc setBuffer:act_x_ offset:0 atIndex:3];
@@ -305,13 +427,20 @@ public:
                 // 2b. Fused QKV Projection (+ optional Qwen2.5 bias)
                 encode_linear(enc, act_norm_, lw.w_qkv_data, lw.w_qkv_scales, lw.qkv,
                               cfg_.has_qkv_bias ? lw.b_qkv : nil, nil,
-                              act_qkv_, M, QKVDim, H);
+                              act_qkv_, M, lw.w_v ? QDim + cfg_.kv_dim() : QKVDim, H);
+                // Attention output is unused until after the KV scatter and
+                // always has at least as many channels as V.
+                if (lw.w_v)
+                    encode_linear(enc, act_norm_, lw.w_v, nil, WeightDType::Q6_K, lw.b_v, nil,
+                                  act_attn_out_, M, cfg_.kv_dim(), H);
 
                 // 2c. Fused QK-Norm (optional Qwen3) + RoPE + Paged KV Cache Scatter
                 [enc setComputePipelineState:pso_rope_kv_];
                 [enc setBuffer:act_qkv_ offset:0 atIndex:0];
-                [enc setBuffer:buf_positions_ offset:0 atIndex:1];
-                [enc setBuffer:buf_kv_slots_ offset:0 atIndex:2];
+                if (feedback) [enc setBytes:input.positions length:sizeof(int32_t) atIndex:1];
+                else [enc setBuffer:buf_positions_ offset:0 atIndex:1];
+                if (feedback) [enc setBytes:input.kv_slots length:sizeof(int32_t) atIndex:2];
+                else [enc setBuffer:buf_kv_slots_ offset:0 atIndex:2];
                 [enc setBuffer:rope_inv_freq_ offset:0 atIndex:3];
                 [enc setBuffer:(cfg_.has_qk_norm ? lw.q_norm : dummy_buf_) offset:0 atIndex:4];
                 [enc setBuffer:(cfg_.has_qk_norm ? lw.k_norm : dummy_buf_) offset:0 atIndex:5];
@@ -321,7 +450,9 @@ public:
                 [enc setBytes:&cfg_.num_q_heads length:sizeof(uint32_t) atIndex:9];
                 [enc setBytes:&cfg_.num_kv_heads length:sizeof(uint32_t) atIndex:10];
                 [enc setBytes:&cfg_.head_dim length:sizeof(uint32_t) atIndex:11];
-                [enc setBytes:&rope_flags length:sizeof(uint32_t) atIndex:12];
+                uint32_t flags = rope_flags | (lw.w_v ? 4u : 0u);
+                [enc setBytes:&flags length:sizeof(uint32_t) atIndex:12];
+                [enc setBuffer:(lw.w_v ? act_attn_out_ : dummy_buf_) offset:0 atIndex:14];
                 [enc setBytes:&eps length:sizeof(float) atIndex:13];
                 [enc dispatchThreadgroups:MTLSizeMake((total_qk_heads + 3) / 4, M, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -332,7 +463,8 @@ public:
                     [enc setBuffer:act_q_ offset:0 atIndex:0];
                     [enc setBuffer:lw.k_cache offset:0 atIndex:1];
                     [enc setBuffer:lw.v_cache offset:0 atIndex:2];
-                    [enc setBuffer:buf_seq_meta_ offset:0 atIndex:3];
+                    if (feedback) [enc setBytes:input.seq_meta length:sizeof(SequenceAttnMeta) atIndex:3];
+                    else [enc setBuffer:buf_seq_meta_ offset:0 atIndex:3];
                     [enc setBuffer:buf_block_tables_ offset:0 atIndex:4];
                     [enc setBuffer:splitk_ml_ offset:0 atIndex:5];
                     [enc setBuffer:splitk_acc_ offset:0 atIndex:6];
@@ -345,7 +477,8 @@ public:
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:pso_flash_reduce_];
-                    [enc setBuffer:buf_seq_meta_ offset:0 atIndex:0];
+                    if (feedback) [enc setBytes:input.seq_meta length:sizeof(SequenceAttnMeta) atIndex:0];
+                    else [enc setBuffer:buf_seq_meta_ offset:0 atIndex:0];
                     [enc setBuffer:splitk_ml_ offset:0 atIndex:1];
                     [enc setBuffer:splitk_acc_ offset:0 atIndex:2];
                     [enc setBuffer:act_attn_out_ offset:0 atIndex:3];
@@ -359,7 +492,8 @@ public:
                     [enc setBuffer:act_q_ offset:0 atIndex:0];
                     [enc setBuffer:lw.k_cache offset:0 atIndex:1];
                     [enc setBuffer:lw.v_cache offset:0 atIndex:2];
-                    [enc setBuffer:buf_seq_meta_ offset:0 atIndex:3];
+                    if (feedback) [enc setBytes:input.seq_meta length:sizeof(SequenceAttnMeta) atIndex:3];
+                    else [enc setBuffer:buf_seq_meta_ offset:0 atIndex:3];
                     [enc setBuffer:buf_block_tables_ offset:0 atIndex:4];
                     [enc setBuffer:act_attn_out_ offset:0 atIndex:5];
                     [enc setBytes:&cfg_.num_q_heads length:sizeof(uint32_t) atIndex:6];
@@ -373,7 +507,8 @@ public:
                     [enc setBuffer:act_q_ offset:0 atIndex:0];
                     [enc setBuffer:lw.k_cache offset:0 atIndex:1];
                     [enc setBuffer:lw.v_cache offset:0 atIndex:2];
-                    [enc setBuffer:buf_seq_meta_ offset:0 atIndex:3];
+                    if (feedback) [enc setBytes:input.seq_meta length:sizeof(SequenceAttnMeta) atIndex:3];
+                    else [enc setBuffer:buf_seq_meta_ offset:0 atIndex:3];
                     [enc setBuffer:buf_block_tables_ offset:0 atIndex:4];
                     [enc setBuffer:act_attn_out_ offset:0 atIndex:5];
                     [enc setBytes:&cfg_.num_q_heads length:sizeof(uint32_t) atIndex:6];
@@ -416,10 +551,22 @@ public:
                 encode_linear(enc, act_final_norm_, lm_head_data_, lm_head_scales_, lm_head_dtype_,
                               nil, nil, act_logits_, ML, cfg_.vocab_size, H);
 
-                if (input.greedy_only && out_greedy_ids != nullptr) {
+                if (use_blocks && want_ids) {
+                    [enc setComputePipelineState:pso_sample_blocks_];
+                    [enc setBuffer:act_logits_ offset:0 atIndex:0];
+                    [enc setBuffer:buf_candidates_ offset:0 atIndex:1];
+                    [enc setBytes:&cfg_.vocab_size length:sizeof(uint32_t) atIndex:2];
+                    [enc setBuffer:buf_sampling_ offset:0 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((cfg_.vocab_size + 255) / 256, ML, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc setComputePipelineState:pso_sample_rows_];
+                    [enc setBuffer:output offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(ML, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                } else if ((input.greedy_only || input.sampling) && want_ids) {
                     [enc setComputePipelineState:pso_argmax_];
                     [enc setBuffer:act_logits_ offset:0 atIndex:0];
-                    [enc setBuffer:buf_greedy_out_ offset:0 atIndex:1];
+                    [enc setBuffer:output offset:0 atIndex:1];
                     [enc setBytes:&cfg_.vocab_size length:sizeof(uint32_t) atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake(ML, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -428,25 +575,18 @@ public:
 
             [enc endEncoding];
             [cmd commit];
-            [cmd waitUntilCompleted];
-
-            if ([cmd status] == MTLCommandBufferStatusError) {
-                std::string err = [[cmd.error localizedDescription] UTF8String];
-                throw std::runtime_error("Metal command buffer execution failed: " + err);
-            }
-        }
-
-        if (input.num_logit_tokens > 0 && input.greedy_only && out_greedy_ids != nullptr) {
-            std::memcpy(out_greedy_ids, [buf_greedy_out_ contents],
-                        input.num_logit_tokens * sizeof(int32_t));
+            return cmd;
         }
     }
 
+public:
     const uint16_t* logits_fp16_ptr() const override {
+        if (pending_) return nullptr;
         return static_cast<const uint16_t*>([act_logits_ contents]);
     }
 
     void read_logits_row_fp32(uint32_t logit_row_idx, float* dst_vocab) const override {
+        if (pending_) throw std::logic_error("Logits unavailable during ID-only decode");
         const uint16_t* row = static_cast<const uint16_t*>([act_logits_ contents]) +
                               static_cast<size_t>(logit_row_idx) * cfg_.vocab_size;
         const uint32_t V = cfg_.vocab_size;
@@ -476,7 +616,7 @@ private:
     id<MTLComputePipelineState> pso_emb_fp16_ = nil;
     bool register_tiles_ = false;
     id<MTLComputePipelineState> pso_affine_embedding_ = nil;
-    id<MTLComputePipelineState> affine_pipelines_[2][4][3] = {};
+    id<MTLComputePipelineState> tile_pipelines_[3][2][5][3] = {};
     id<MTLComputePipelineState> pso_emb_q4_ = nil;
     id<MTLComputePipelineState> pso_rmsnorm_ = nil;
     id<MTLComputePipelineState> pso_gather_rmsnorm_ = nil;
@@ -497,6 +637,7 @@ private:
     id<MTLComputePipelineState> pso_flash_prefill_mma_ = nil, pso_flash_128_ = nil;
     id<MTLComputePipelineState> pso_flash_splitk_ = nil;
     id<MTLComputePipelineState> pso_flash_reduce_ = nil;
+    id<MTLComputePipelineState> pso_sample_blocks_ = nil, pso_sample_rows_ = nil;
     id<MTLComputePipelineState> pso_argmax_ = nil;
 
     ModelConfig cfg_;
@@ -537,6 +678,7 @@ private:
     id<MTLBuffer> buf_seq_meta_ = nil;
     id<MTLBuffer> buf_block_tables_ = nil;
     id<MTLBuffer> buf_logit_indices_ = nil;
+    id<MTLBuffer> buf_sampling_ = nil, buf_candidates_ = nil;
     id<MTLBuffer> buf_greedy_out_ = nil;
 
     id<MTLComputePipelineState> make_pso(const char* name, MTLFunctionConstantValues* values = nil) {
@@ -604,6 +746,8 @@ private:
         pso_flash_128_ = make_pso("paged_flash_128");
         pso_flash_splitk_ = make_pso("paged_flash_decoding_splitk");
         pso_flash_reduce_ = make_pso("paged_flash_decoding_reduce");
+        pso_sample_blocks_ = make_pso("sample_blocks");
+        pso_sample_rows_ = make_pso("sample_rows");
         pso_argmax_ = make_pso("argmax_fp16");
     }
 
@@ -638,7 +782,7 @@ private:
         if (!p) {
             auto* v = [MTLFunctionConstantValues new];
             uint32_t format = uint32_t(dtype);
-            if (variant != Paired) [v setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
+            [v setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
             if (variant != Embedding) [v setConstantValue:&fused type:MTLDataTypeBool atIndex:1];
             p = make_pso(names_[variant], v);
         }
@@ -648,19 +792,28 @@ private:
     void encode_quantized(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
                           id<MTLBuffer> scales, WeightDType dtype, id<MTLBuffer> bias, id<MTLBuffer> residual,
                           id<MTLBuffer> y, uint32_t M, uint32_t N, uint32_t K, bool fused) {
-        if (dtype == WeightDType::Q4_A64) {
-            const char* names[] = {"affine_vector", "affine_8", "affine_32", "affine_64"};
-            unsigned v = M == 1 ? 0 : M <= 8 ? 1 : M <= 32 ? 2 : 3;
-            unsigned bm = v == 0 ? 1 : v == 1 ? 8 : v == 2 ? 32 : 64;
+        // Native K blocks carry their own scales. Retain the vector path for
+        // one row and the general kernels for tails or unknown SIMD layouts.
+        const bool native_k = is_k_quant(dtype) && register_tiles_ && N % 8 == 0 && M > 1;
+        if (dtype == WeightDType::Q4_A64 || native_k) {
+            static constexpr const char* names[] = {
+                "affine_vector", "quantized_8", "quantized_16", "quantized_32", "quantized_64"};
+            static constexpr unsigned tile_rows[] = {1, 8, 16, 32, 64};
+            unsigned v = 0;
+            while (v + 1 < std::size(tile_rows) && M > tile_rows[v]) ++v;
+            unsigned bm = tile_rows[v];
             // Short batches split the reduction across SIMD groups to expose
             // parallelism. Large vocabulary projections have enough rows already.
             unsigned mode = v < 2 && N < 65536 ? (M == 1 ? 1 : 2) : 0;
             uint32_t parts = 1u << mode;
-            auto& p = affine_pipelines_[fused][v][mode];
+            unsigned format_index = !native_k ? 0 : dtype == WeightDType::Q4_K ? 1 : 2;
+            auto& p = tile_pipelines_[format_index][fused][v][mode];
             if (!p) {
                 auto constants = [MTLFunctionConstantValues new];
                 [constants setConstantValue:&fused type:MTLDataTypeBool atIndex:1];
                 [constants setConstantValue:&parts type:MTLDataTypeUInt atIndex:2];
+                uint32_t format = uint32_t(dtype);
+                if (v != 0) [constants setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
                 p = make_pso(names[v], constants);
             }
             uint32_t shape[] = {M, N, K, (bias ? 1u : 0u) | (residual ? 2u : 0u)};
@@ -671,7 +824,7 @@ private:
             [enc setBuffer:(residual ?: dummy_buf_) offset:0 atIndex:3];
             [enc setBuffer:y offset:0 atIndex:4];
             [enc setBytes:shape length:sizeof(shape) atIndex:5];
-            [enc setBuffer:scales offset:0 atIndex:6];
+            [enc setBuffer:(scales ?: dummy_buf_) offset:0 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(parts == 1 ? (N + 31) / 32 : N / 8, (M + bm - 1) / bm, 1)
                 threadsPerThreadgroup:MTLSizeMake(parts == 1 ? 128 : 32 * parts, 1, 1)];
             return;
@@ -725,8 +878,8 @@ private:
         // for ragged prompts. Dedicated scratch keeps in-place residuals untouched.
         uint32_t rows = M <= 8 ? M : (M <= 16 ? 16 : (M <= 32 ? 32 : 64));
         ShapeKey key{dtype, fused, rows, N, K};
-        if (M == 1 && dtype == WeightDType::Q6_K) {
-            dispatch(enc, Single, x, y, M);
+        if (M == 1 && is_k_quant(dtype)) {
+            dispatch(enc, Paired, x, y, M);
             return;
         }
         auto it = choices_.find(key);

@@ -654,6 +654,7 @@ void ModelLoader::load_gguf(
     }
 
     // Per-layer weights with automatic QKV & Gate+Up fusion
+    out_weights.layers.clear();
     out_weights.layers.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         auto& lw = out_weights.layers[l];
@@ -666,10 +667,18 @@ void ModelLoader::load_gguf(
         const auto& tq = tensors.at(lp + "attn_q.weight");
         const auto& tk = tensors.at(lp + "attn_k.weight");
         const auto& tv = tensors.at(lp + "attn_v.weight");
-        allocate_quant_matrix(lw.w_qkv, cfg.qkv_dim(), cfg.hidden_dim, format({tq.type, tk.type, tv.type}));
+        // Q4_K_M often promotes only V to Q6_K. Preserve the original
+        // blocks instead of expanding the whole QKV matrix to FP16.
+        const bool split_v = opts.target_dtype == WeightDType::AUTO && tq.type == tk.type &&
+                             tq.type == GGML_TYPE_Q4_K && tv.type == GGML_TYPE_Q6_K;
+        allocate_quant_matrix(lw.w_qkv, split_v ? cfg.q_dim()+cfg.kv_dim() : cfg.qkv_dim(),
+                              cfg.hidden_dim, split_v ? WeightDType::Q4_K : format({tq.type, tk.type, tv.type}));
         pack_ggml_into_quant_matrix(lw.w_qkv, 0, tensor_ptr(tq, cfg.hidden_dim, cfg.q_dim()), tq.type, cfg.q_dim(), cfg.hidden_dim, opts.num_threads);
         pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim(), tensor_ptr(tk, cfg.hidden_dim, cfg.kv_dim()), tk.type, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
-        pack_ggml_into_quant_matrix(lw.w_qkv, cfg.q_dim() + cfg.kv_dim(), tensor_ptr(tv, cfg.hidden_dim, cfg.kv_dim()), tv.type, cfg.kv_dim(), cfg.hidden_dim, opts.num_threads);
+        if (split_v) allocate_quant_matrix(lw.w_v, cfg.kv_dim(), cfg.hidden_dim, WeightDType::Q6_K);
+        pack_ggml_into_quant_matrix(split_v ? lw.w_v : lw.w_qkv, split_v ? 0 : cfg.q_dim()+cfg.kv_dim(),
+                                   tensor_ptr(tv, cfg.hidden_dim, cfg.kv_dim()), tv.type, cfg.kv_dim(),
+                                   cfg.hidden_dim, opts.num_threads);
 
         if (cfg.has_qkv_bias) {
             lw.b_qkv.allocate(static_cast<size_t>(cfg.qkv_dim()) * sizeof(float));
@@ -921,6 +930,7 @@ void ModelLoader::load_safetensors_dir(
     out_weights.lm_head_tied = cfg.tie_word_embeddings;
     if (!cfg.tie_word_embeddings) matrix(out_weights.lm_head, cfg.hidden_dim, {{"lm_head", cfg.vocab_size}});
 
+    out_weights.layers.clear();
     out_weights.layers.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         auto& lw = out_weights.layers[l];
@@ -1091,6 +1101,7 @@ void ModelLoader::build_synthetic_model(
         fill_quant_matrix(out_weights.lm_head, cfg.vocab_size, cfg.hidden_dim, 2);
     }
 
+    out_weights.layers.clear();
     out_weights.layers.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         auto& lw = out_weights.layers[l];
@@ -1199,7 +1210,8 @@ void ModelLoader::save_gguf(
         add_1d_f32(lp + "ffn_norm.weight", lw.ffn_norm, cfg.hidden_dim);
         add_quant_slice(lp + "attn_q.weight", lw.w_qkv, 0, cfg.q_dim());
         add_quant_slice(lp + "attn_k.weight", lw.w_qkv, cfg.q_dim(), cfg.kv_dim());
-        add_quant_slice(lp + "attn_v.weight", lw.w_qkv, cfg.q_dim() + cfg.kv_dim(), cfg.kv_dim());
+        if (lw.w_v.rows) add_quant_slice(lp + "attn_v.weight", lw.w_v, 0, cfg.kv_dim());
+        else add_quant_slice(lp + "attn_v.weight", lw.w_qkv, cfg.q_dim() + cfg.kv_dim(), cfg.kv_dim());
         add_quant_slice(lp + "attn_output.weight", lw.w_o, 0, cfg.hidden_dim);
         add_quant_slice(lp + "ffn_gate.weight", lw.w_gate_up, 0, cfg.intermediate_dim);
         add_quant_slice(lp + "ffn_up.weight", lw.w_gate_up, cfg.intermediate_dim, cfg.intermediate_dim);

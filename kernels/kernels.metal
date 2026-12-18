@@ -1078,6 +1078,7 @@ kernel void fused_rope_and_paged_kv_write(
     constant uint& head_dim          [[buffer(11)]],
     constant uint& flags             [[buffer(12)]], // bit 0: rope_is_neox, bit 1: has_qk_norm
     constant float& norm_eps         [[buffer(13)]],
+    device const half* separate_v    [[buffer(14)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
     uint lane                        [[thread_index_in_simdgroup]])
@@ -1089,7 +1090,8 @@ kernel void fused_rope_and_paged_kv_write(
 
     uint q_dim = num_q_heads * head_dim;
     uint kv_dim = num_kv_heads * head_dim;
-    uint qkv_stride = q_dim + 2u * kv_dim;
+    bool split_v = (flags & 4u) != 0;
+    uint qkv_stride = q_dim + (split_v ? 1u : 2u) * kv_dim;
     bool is_q = (head_idx < num_q_heads);
     uint kv_h = is_q ? 0u : (head_idx - num_q_heads);
 
@@ -1102,7 +1104,8 @@ kernel void fused_rope_and_paged_kv_write(
 
     // If this is a K head, also scatter-copy the matching V head directly into paged V cache!
     if (!is_q) {
-        device const half* src_v = token_qkv + q_dim + kv_dim + kv_h * head_dim;
+        device const half* src_v = (split_v ? separate_v + ulong(tok_idx)*kv_dim
+                                            : token_qkv + q_dim + kv_dim) + kv_h*head_dim;
         device half* dst_v = v_cache + ulong(kv_slot) * kv_dim + kv_h * head_dim;
         for (uint d = lane; d < head_dim; d += 32u) {
             dst_v[d] = src_v[d];
@@ -1718,11 +1721,156 @@ kernel void argmax_fp16(
     }
 }
 
+// Exact top-k selection. Each SIMD group first reduces 256 contiguous logits.
+// The merge only needs to revisit the block containing the previous winner.
+struct RowSampling {
+    uint k;
+    float inv_temp, top_p, min_p, uniform;
+};
+struct Candidate { float score; uint id; };
+struct SampleBlock { Candidate best; float mass; };
+constant uint kFullDistribution = 0xffffffffu;
+
+inline bool better(Candidate a, Candidate b) {
+    return a.score > b.score || (a.score == b.score && a.id < b.id);
+}
+
+inline Candidate simd_best(Candidate a) {
+    float score = simd_max(a.score);
+    uint id = simd_min(a.score == score ? a.id : 0xffffffffu);
+    return {score, id};
+}
+
+inline Candidate block_best(device const half* row, uint vocab, uint block, uint lane,
+                            Candidate previous) {
+    Candidate best = {-INFINITY, 0xffffffffu};
+    for (uint i = block*256 + lane; i < min(vocab, (block+1)*256); i += 32) {
+        Candidate item = {float(row[i]), i};
+        if (better(previous, item) && better(item, best)) best = item;
+    }
+    return simd_best(best);
+}
+
+kernel void sample_blocks(device const half* logits [[buffer(0)]],
+                          device SampleBlock* blocks [[buffer(1)]],
+                          constant uint& vocab [[buffer(2)]],
+                          device const RowSampling* params [[buffer(3)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    RowSampling p = params[group.y];
+    if (!p.k) return;
+    Candidate best = block_best(logits + ulong(group.y)*vocab, vocab, group.x, lane,
+                                {INFINITY, 0u});
+    float mass = 0;
+    if (p.k == kFullDistribution) {
+        device const half* row = logits + ulong(group.y)*vocab;
+        for (uint i=group.x*256+lane; i<min(vocab,(group.x+1)*256); i+=32)
+            mass += exp((float(row[i])-best.score)*p.inv_temp);
+        mass = simd_sum(mass);
+    }
+    if (lane == 0) blocks[group.y*((vocab+255)/256)+group.x] = {best, mass};
+}
+
+// One SIMD group per row. Logit ties use the lowest token ID, as on CPU.
+kernel void sample_rows(device const half* logits [[buffer(0)]],
+                        device const SampleBlock* blocks [[buffer(1)]],
+                        constant uint& vocab [[buffer(2)]],
+                        device const RowSampling* params [[buffer(3)]],
+                        device int* ids [[buffer(4)]],
+                        uint row [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    RowSampling p = params[row];
+    if (!p.k) return;
+    uint count = (vocab+255)/256;
+    threadgroup Candidate heads[1024];
+    threadgroup Candidate sorted[64];
+    blocks += row*count;
+    // Unrestricted temperature sampling uses a two-level CDF in token-ID
+    // order. Normalize the block totals to a common peak before drawing.
+    if (p.k == kFullDistribution) {
+        float peak = -INFINITY;
+        for (uint b=lane; b<count; b+=32) peak = max(peak,blocks[b].best.score);
+        peak = simd_max(peak);
+        for (uint b=lane; b<count; b+=32)
+            heads[b].score = blocks[b].mass * exp((blocks[b].best.score-peak)*p.inv_temp);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane != 0) return;
+        float total = 0;
+        for (uint b=0; b<count; ++b) total += heads[b].score;
+        float target = p.uniform*total, prefix = 0;
+        uint b = 0;
+        while (b+1 < count && prefix+heads[b].score < target) prefix += heads[b++].score;
+        uint end = min(vocab,(b+1)*256);
+        device const half* values = logits + ulong(row)*vocab;
+        float cdf = 0;
+        for (uint i=b*256; i<end; ++i) {
+            cdf += exp((float(values[i])-peak)*p.inv_temp);
+            if (cdf >= target-prefix || i+1 == end) {
+                ids[row] = i;
+                return;
+            }
+        }
+        return;
+    }
+    for (uint b=lane; b<count; b+=32) heads[b] = blocks[b].best;
+    for (uint i=0; i<p.k; ++i) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        Candidate best = {-INFINITY, 0xffffffffu};
+        for (uint b=lane; b<count; b+=32)
+            if (better(heads[b],best)) best = heads[b];
+        best = simd_best(best);
+        if (best.id >= vocab) {
+            if (lane == 0) ids[row] = i ? sorted[0].id : 0;
+            return;
+        }
+        if (lane == 0) sorted[i] = best;
+        if (i+1 < p.k) {
+            uint b = best.id/256;
+            Candidate next = block_best(logits + ulong(row)*vocab, vocab, b, lane, best);
+            if (lane == 0) heads[b] = next;
+        }
+    }
+    if (lane != 0) return;
+    if (p.k == 1) {
+        ids[row] = sorted[0].id;
+        return;
+    }
+    float peak = sorted[0].score, sum = 0;
+    for (uint i=0; i<p.k; ++i) {
+        sorted[i].score = exp((sorted[i].score-peak)*p.inv_temp);
+        sum += sorted[i].score;
+    }
+    float kept = 0;
+    uint n = 0;
+    for (uint i=0; i<p.k; ++i) {
+        if (i && sorted[i].score < p.min_p) break;
+        kept += sorted[i].score;
+        n = i+1;
+        if (p.top_p < 0.9999f && kept >= p.top_p*sum) break;
+    }
+    float target = p.uniform*kept, cdf = 0;
+    for (uint i=0; i<n; ++i) {
+        cdf += sorted[i].score;
+        if (target <= cdf || i+1 == n) {
+            ids[row] = sorted[i].id;
+            return;
+        }
+    }
+}
+
 // GGML K blocks. A lane reads 16 contiguous weights, the smallest Q6_K scale
 // group. Keep the block scales in float until the FP16 activation boundary.
 constant uint kFormat [[function_constant(0)]];
 constant bool kSwiGLU [[function_constant(1)]];
 struct KValues { half4 v[4]; };
+
+// Each Q4_K block packs eight 6-bit scale/minimum pairs in 12 bytes.
+inline float2 q4_k_factors(device const uchar* block, uint g) {
+    device const uchar* s = block + 4;
+    uint scale = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
+    uint minimum = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
+    return float2(*reinterpret_cast<device const half2*>(block)) * float2(scale, minimum);
+}
 
 inline KValues read_k16(device const uchar* data, device const half* scales, uint row, uint K, uint k) {
     ulong block = (ulong(row) * K + k) >> 8;
@@ -1736,11 +1884,8 @@ inline KValues read_k16(device const uchar* data, device const half* scales, uin
             result.v[j] = half4((float4((q[j] >> ((k&16)/4)) & 15) - 8.0f) * d);
     } else if (kFormat == 12) {
         device const uchar* b = data + block * 144;
-        device const uchar* s = b + 4;
         uint g = i >> 5;
-        uint scale = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
-        uint minimum = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
-        float2 factors = float2(*reinterpret_cast<device const half2*>(b)) * float2(scale, minimum);
+        float2 factors = q4_k_factors(b, g);
         device const uchar4* q = reinterpret_cast<device const uchar4*>(b + 16 + (g/2)*32 + (i&31));
         for (uint j=0; j<4; ++j)
             result.v[j] = half4(float4((q[j] >> ((g&1)*4)) & 15) * factors.x - factors.y);
@@ -1788,38 +1933,73 @@ inline void k_store(float a, float u, uint m, uint n, constant KShape& shape,
 }
 
 // No threadgroup cache or barriers in the decode path.
-// Consume both nibbles of every Q4_K byte together. Factor out the
-// block scales from the dot product and share the activation sums.
-inline float k4_pair(device const uchar* data, uint row, uint K, uint t,
-                     float4 xl, float4 xh, float2 sums) {
-    device const uchar* b = data + (ulong(row)*(K/256) + t/32)*144;
-    uint g = ((t/8)&3)*2;
-    device const uchar* s = b+4;
-    uchar2 sc, mn;
-    if (g<4) {
-        sc = uchar2(s[g],s[g+1]) & 63;
-        mn = uchar2(s[g+4],s[g+5]) & 63;
-    } else {
-        uchar2 l = uchar2(s[g+4],s[g+5]);
-        sc = (l & 15) | ((uchar2(s[g-4],s[g-3]) >> 6) << 4);
-        mn = (l >> 4) | ((uchar2(s[g],s[g+1]) >> 6) << 4);
+// Process each Q4_K byte once, sharing input sums across gate and up.
+// Eight lanes span a 256-weight block, two per pair of scale groups.
+inline float k4_wide(device const uchar* data, uint row, uint K, uint t,
+                     thread const float4* x, float2 sums) {
+    device const uchar* b = data + (ulong(row)*(K/256) + t/8)*144;
+    uint g=(t%8)&6;
+    float2 lo=q4_k_factors(b,g), hi=q4_k_factors(b,g+1);
+    uint4 words = reinterpret_cast<device const uint4*>(b+16)[t%8];
+    float4 a(0), u(0);
+    #pragma clang loop unroll(full)
+    for (uint j=0; j<4; ++j) {
+        uchar4 q=as_type<uchar4>(words[j]);
+        a+=x[j]*float4(q&15);
+        u+=x[j+4]*float4(q>>4);
     }
-    uchar4 q = reinterpret_cast<device const uchar4*>(b+16)[t%32];
-    float2 factors = float2(*reinterpret_cast<device const half2*>(b));
-    float2 prod(dot(xl,float4(q&15)),dot(xh,float4(q>>4)));
-    return factors.x * dot(float2(sc),prod) - factors.y * dot(float2(mn),sums);
+    return dot(a,float4(lo.x))+dot(u,float4(hi.x))-dot(sums,float2(lo.y,hi.y));
+}
+
+// A Q6_K lane consumes eight positions in all four 32-weight groups
+// sharing the same high bits. Only 2-byte alignment is guaranteed.
+inline float k6_wide(device const uchar* data, uint row, uint K, uint t,
+                     thread const float4* x) {
+    device const uchar* b = data + (ulong(row)*(K/256) + t/8)*210;
+    uint h=(t/4)%2, off=(t%4)*8;
+    device const packed_ushort2* lo = reinterpret_cast<device const packed_ushort2*>(b+h*64+off);
+    device const packed_ushort2* hi = reinterpret_cast<device const packed_ushort2*>(b+128+h*32+off);
+    float d=float(*reinterpret_cast<device const half*>(b+208));
+    float acc=0;
+    #pragma clang loop unroll(full)
+    for (uint g=0; g<4; ++g) {
+        float scale=float(as_type<char>(b[192+h*8+2*g+off/16]));
+        float4 prod(0);
+        for (uint j=0; j<2; ++j) {
+            uchar4 low=(as_type<uchar4>(lo[(g%2)*8+j])>>((g/2)*4))&15;
+            uchar4 high=(as_type<uchar4>(hi[j])>>(2*g))&3;
+            prod+=x[g*2+j]*(float4(low | (high<<4))-32.0f);
+        }
+        acc+=dot(prod,float4(scale));
+    }
+    return acc*d;
 }
 
 kernel void k_paired(K_LINEAR_ARGS) {
     uint n=group.x*4+tid/32, lane=tid%32;
     if (n>=shape.N) return;
     float a=0, u=0;
-    for (uint t=lane; t<shape.K/8; t+=32) {
-        uint p=(t/8)*16 + t%8;
-        float4 xl=float4(x[p]), xh=float4(x[p+8]);
-        float2 sums(dot(xl,float4(1)),dot(xh,float4(1)));
-        a+=k4_pair(data,n,shape.K,t,xl,xh,sums);
-        if (kSwiGLU) u+=k4_pair(data,n+shape.N,shape.K,t,xl,xh,sums);
+    for (uint t=lane; t<shape.K/32; t+=32) {
+        float4 v[8];
+        if (kFormat == 14) {
+            uint p=(t/4)*32+(t%4)*2;
+            for (uint g=0; g<4; ++g) {
+                v[2*g]=float4(x[p+8*g]);
+                v[2*g+1]=float4(x[p+8*g+1]);
+            }
+            a+=k6_wide(data,n,shape.K,t,v);
+            if (kSwiGLU) u+=k6_wide(data,n+shape.N,shape.K,t,v);
+        } else {
+            uint p=(t/2)*16+(t%2)*4;
+            float2 sums(0);
+            for (uint j=0; j<4; ++j) {
+                v[j]=float4(x[p+j]);
+                v[j+4]=float4(x[p+j+8]);
+                sums+=float2(dot(v[j],float4(1)),dot(v[j+4],float4(1)));
+            }
+            a+=k4_wide(data,n,shape.K,t,v,sums);
+            if (kSwiGLU) u+=k4_wide(data,n+shape.N,shape.K,t,v,sums);
+        }
     }
     float g=simd_sum(a), v=kSwiGLU ? simd_sum(u) : 0;
     if (lane==0) k_store(g,v,0,n,shape,bias,residual,y);
@@ -1951,7 +2131,7 @@ kernel void affine_embedding(device const int* ids [[buffer(0)]],
         y[gid.y*K+(k/64)*64+(gid.x&7)+j*8]=fma(half((q>>(4*j))&15),dm.x,dm.y);
 }
 
-#define AFFINE_ARGS \
+#define TILE_ARGS \
     device const half* x [[buffer(0)]], device const uint2* w [[buffer(1)]], \
     device const float* bias [[buffer(2)]], device const half* residual [[buffer(3)]], \
     device half* y [[buffer(4)]], constant KShape& shape [[buffer(5)]], \
@@ -1974,7 +2154,7 @@ inline float4 reduce_parts(float4 v, uint sg, uint id, uint count, threadgroup f
     return v;
 }
 
-kernel void affine_vector(AFFINE_ARGS) {
+kernel void affine_vector(TILE_ARGS) {
     uint t=kPartitions==1 ? group.x*4+sg : group.x;
     if (t*8>=shape.N) return;
     uint r=fragment_row(lane), c=fragment_col(lane);
@@ -2013,9 +2193,59 @@ kernel void affine_vector(AFFINE_ARGS) {
     }
 }
 
-inline simdgroup_matrix<half,8,8> affine_fragment(uint2 q, half4 dm, uint i) {
+// Each lane supplies two output columns at eight K positions spaced
+// eight apart. Read native GGML blocks directly into the same register
+// layout as affine Q4, rounding to half only after dequantization.
+struct WeightTile { half2 values[8]; };
+
+inline WeightTile load_tile(device const uint2* w, device const half4* params,
+                            uint t, uint b, uint stride, uint lane, uint r, uint c) {
+    WeightTile out;
+    if (kFormat == 5) {
+        uint tile=t*stride+b;
+        uint2 q=w[tile*32+lane];
+        half4 dm=params[tile*4+c/2];
+        #pragma clang loop unroll(full)
+        for (uint i=0; i<8; ++i)
+            out.values[i]=fma(half2((q>>(4*i))&15),dm.xz,dm.yw);
+        return out;
+    }
+
+    device const uchar* data=reinterpret_cast<device const uchar*>(w);
+    #pragma clang loop unroll(full)
+    for (uint j=0; j<2; ++j) {
+        ulong index=ulong(t*8+c+j)*(stride/4)+b/4;
+        if (kFormat == 12) {
+            // A byte spans two adjacent 32-weight groups.
+            device const uchar* block=data+index*144;
+            device const uchar* q=block+16+(b%4)*32+r;
+            for (uint h=0; h<2; ++h) {
+                uint g=(b%4)*2+h;
+                float2 f=q4_k_factors(block,g);
+                for (uint i=0; i<4; ++i)
+                    out.values[h*4+i][j]=half(float((q[i*8]>>(4*h))&15)*f.x-f.y);
+            }
+        } else {
+            // Q6_K uses a signed scale every 16 weights. The low and
+            // high bits are packed separately in each 128-weight half.
+            device const uchar* block=data+index*210;
+            device const uchar* lo=block+((b/2)%2)*64+r;
+            device const uchar* hi=block+128+((b/2)%2)*32+r;
+            float d=float(*reinterpret_cast<device const half*>(block+208));
+            for (uint i=0; i<8; ++i) {
+                uint shift=(b%2)*4;
+                uint low=(lo[i*8]>>shift)&15;
+                uint high=(hi[(i%4)*8]>>(shift+(i/4)*2))&3;
+                float scale=d*float(as_type<char>(block[192+(b%4)*4+i/2]));
+                out.values[i][j]=half((float(low | (high<<4))-32.0f)*scale);
+            }
+        }
+    }
+    return out;
+}
+
+inline simdgroup_matrix<half,8,8> weight_fragment(half2 v) {
     simdgroup_matrix<half,8,8> frag;
-    half2 v=fma(half2((q>>(4*i))&15),dm.xz,dm.yw);
     frag.thread_elements()[0]=v.x;
     frag.thread_elements()[1]=v.y;
     return frag;
@@ -2024,29 +2254,24 @@ inline simdgroup_matrix<half,8,8> affine_fragment(uint2 q, half4 dm, uint i) {
 // Keep activations, weights and partial sums in registers, including
 // the SwiGLU epilogue. No padded reads on the final query tile.
 template<uint R>
-kernel void affine_matmul(AFFINE_ARGS) {
+kernel void quantized_matmul(TILE_ARGS) {
     uint t=kPartitions==1 ? group.x*4+sg : group.x;
     if (t*8>=shape.N) return;
     uint m0=group.y*(R*8), c=fragment_col(lane), r=fragment_row(lane);
-    uint stride=shape.K/64, delta=(shape.N/8)*stride;
+    uint stride=shape.K/64;
     simdgroup_matrix<float,8,8> acc[R], up[R];
     for (uint j=0;j<R;++j) {
         acc[j]=make_filled_simdgroup_matrix<float,8,8>(0);
         if (kSwiGLU) up[j]=make_filled_simdgroup_matrix<float,8,8>(0);
     }
     for (uint b=kPartitions==1 ? 0 : sg;b<stride;b+=kPartitions) {
-        uint tile=t*stride+b;
-        uint2 q=w[tile*32+lane], qu;
-        half4 dm=params[tile*4+c/2], du;
-        if (kSwiGLU) {
-            qu=w[(tile+delta)*32+lane];
-            du=params[(tile+delta)*4+c/2];
-        }
+        WeightTile gate=load_tile(w,params,t,b,stride,lane,r,c), other;
+        if (kSwiGLU) other=load_tile(w,params,t+shape.N/8,b,stride,lane,r,c);
         #pragma clang loop unroll(full)
         for (uint i=0;i<8;++i) {
-            auto weight=affine_fragment(q,dm,i);
+            auto weight=weight_fragment(gate.values[i]);
             simdgroup_matrix<half,8,8> u;
-            if (kSwiGLU) u=affine_fragment(qu,du,i);
+            if (kSwiGLU) u=weight_fragment(other.values[i]);
             for (uint j=0;j<R;++j) {
                 simdgroup_matrix<half,8,8> a;
                 uint m=min(m0+j*8+r,shape.M-1);
@@ -2079,10 +2304,11 @@ kernel void affine_matmul(AFFINE_ARGS) {
                     m,t*8+c+i,shape,bias,residual,y);
     }
 }
-template [[host_name("affine_8")]] kernel void affine_matmul<1>(AFFINE_ARGS);
-template [[host_name("affine_32")]] kernel void affine_matmul<4>(AFFINE_ARGS);
-template [[host_name("affine_64")]] kernel void affine_matmul<8>(AFFINE_ARGS);
-#undef AFFINE_ARGS
+template [[host_name("quantized_8")]] kernel void quantized_matmul<1>(TILE_ARGS);
+template [[host_name("quantized_16")]] kernel void quantized_matmul<2>(TILE_ARGS);
+template [[host_name("quantized_32")]] kernel void quantized_matmul<4>(TILE_ARGS);
+template [[host_name("quantized_64")]] kernel void quantized_matmul<8>(TILE_ARGS);
+#undef TILE_ARGS
 
 // Head width 128. Retain each query and its online softmax numerator in
 // registers throughout the causal scan. Each group visits one KV page at a time.

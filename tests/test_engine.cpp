@@ -13,6 +13,7 @@
 #include <sstream>
 #include <iostream>
 #include <random>
+#include <numeric>
 #include <vector>
 
 #include "backend.h"
@@ -249,6 +250,12 @@ void make_mixed_model(carbon::ModelWeights& w, carbon::Tokenizer& tok) {
     };
     fill(w.tok_embeddings, WeightDType::Q6_K);
     for (auto& l : w.layers) {
+        if (&l == &w.layers.front()) {
+            l.w_qkv.rows -= w.config.kv_dim();
+            l.w_v.rows = w.config.kv_dim();
+            l.w_v.cols = w.config.hidden_dim;
+            fill(l.w_v, WeightDType::Q6_K);
+        }
         fill(l.w_qkv, WeightDType::Q4_K);
         fill(l.w_gate_up, WeightDType::Q4_K);
         fill(l.w_down, WeightDType::Q6_K);
@@ -266,6 +273,7 @@ void make_mixed_model(carbon::ModelWeights& w, carbon::Tokenizer& tok) {
     check(w.tok_embeddings, copy.tok_embeddings);
     for (size_t i=0; i<w.layers.size(); ++i) {
         check(w.layers[i].w_qkv, copy.layers[i].w_qkv);
+        if (w.layers[i].w_v.rows) check(w.layers[i].w_v, copy.layers[i].w_v);
         check(w.layers[i].w_gate_up, copy.layers[i].w_gate_up);
         check(w.layers[i].w_down, copy.layers[i].w_down);
     }
@@ -335,6 +343,91 @@ void load_affine_fixture(carbon::ModelWeights& w, carbon::Tokenizer& tok) {
         float expected = ((first_word >> (i * 4)) & 15) * 0.0078125f - 0.05859375f;
         ASSERT_TRUE(row[i] == expected, "Affine nibble order changed");
     }
+}
+
+// Reference uses the actual Metal logits so this isolates selection from
+// small CPU/GPU rounding differences in the preceding transformer layers.
+static int32_t reference_sample(const std::vector<float>& scores, carbon::RowSampling p) {
+    std::vector<int32_t> ids(scores.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    if (p.k == carbon::RowSampling::full_distribution)
+        p.k = ids.size();
+    else
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return scores[a] > scores[b]; });
+    const float peak = *std::max_element(scores.begin(), scores.end());
+    std::vector<float> mass(p.k);
+    for (unsigned i = 0; i < p.k; ++i)
+        mass[i] = std::exp((scores[ids[i]] - peak) * p.inv_temp);
+    float total = std::accumulate(mass.begin(), mass.end(), 0.0f);
+    float kept = 0;
+    unsigned n = 0;
+    while (n < p.k && (!n || mass[n] >= p.min_p)) {
+        kept += mass[n++];
+        if (p.top_p < 0.9999f && kept >= p.top_p * total) break;
+    }
+    float cdf = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        cdf += mass[i];
+        if (p.uniform * kept <= cdf) return ids[i];
+    }
+    return ids[n-1];
+}
+
+// Use uniform logits to make seeded draws comparable across backends even
+// when CPU and Metal transformer arithmetic differ. Include CPU-only rows.
+static void test_mixed_sampling(std::unique_ptr<carbon::ComputeBackend> metal) {
+    auto generate = [](std::unique_ptr<carbon::ComputeBackend> backend) {
+        carbon::ModelWeights w;
+        carbon::Tokenizer tok;
+        carbon::ModelLoader::build_synthetic_model("tiny", w, tok, carbon::WeightDType::FP16, 42);
+        std::memset(w.final_norm.ptr, 0, w.final_norm.size_bytes);
+        carbon::EngineConfig cfg;
+        cfg.num_kv_blocks = 16;
+        cfg.max_batch_tokens = 32;
+        cfg.max_concurrent_seqs = 8;
+        carbon::InferenceEngine engine(std::move(w), std::move(tok), std::move(backend), cfg);
+        std::vector<std::vector<int32_t>> tokens(5);
+        for (int i = 0; i < 5; ++i) {
+            carbon::SamplingParams sp;
+            sp.ignore_eos = true;
+            sp.max_tokens = 6;
+            sp.seed = 123 + i;
+            sp.temperature = i == 0 ? 0 : 0.7f;
+            sp.top_k = i == 1 ? 0 : i == 2 ? 80 : 40;
+            if (i == 3) sp.top_p = 0.75f;
+            if (i == 4) sp.repetition_penalty = 1.1f;
+            engine.submit_request({10, 11+i}, sp, [&, i](const carbon::StreamChunk& ch) {
+                if (ch.token_id >= 0) tokens[i].push_back(ch.token_id);
+                return true;
+            });
+        }
+        for (int i = 0; i < 6; ++i) engine.step_once();
+
+        // Stop after a single-token prompt while the next slot is queued.
+        // Another request may immediately reuse the released page.
+        carbon::SamplingParams greedy;
+        greedy.max_tokens = 4;
+        greedy.ignore_eos = true;
+        unsigned emitted = 0;
+        engine.submit_request({33}, greedy, [&](const carbon::StreamChunk&) {
+            ++emitted;
+            return false;
+        });
+        engine.step_once();
+        engine.submit_request({44}, greedy, [&](const carbon::StreamChunk& chunk) {
+            ASSERT_TRUE(chunk.token_id == 0, "Cancelled request leaked into next decode");
+            ++emitted;
+            return true;
+        });
+        for (int i = 0; i < 4; ++i) engine.step_once();
+        ASSERT_TRUE(emitted == 5, "Wrong callback count after cancellation");
+        return tokens;
+    };
+    auto gpu = generate(std::move(metal));
+    auto cpu = generate(carbon::create_neon_backend(4));
+    for (const auto& seq : gpu) ASSERT_TRUE(seq.size() == 6, "Missing sampled tokens");
+    ASSERT_TRUE(gpu == cpu, "Seeded mixed sampling diverged between Metal and CPU");
+    std::printf("[PASS] Seeded mixed greedy, temperature, top-k and CPU fallback sampling\n");
 }
 
 void test_metal_vs_neon_parity_if_available() {
@@ -422,16 +515,18 @@ void test_metal_vs_neon_parity_if_available() {
         ASSERT_TRUE(max_diff_prefill < 0.05f, "Metal vs NEON prefill (M=159 simdgroup_matrix) logit diff > 0.05");
         ASSERT_TRUE(g_metal == g_neon, "Metal vs NEON prefill greedy argmax mismatch");
 
-        if (dt == carbon::WeightDType::Q4_A64) {
-            // Tail rows in the 32-row tile and a partially filled KV page.
-            sm.q_len = sm.kv_len = inp.total_tokens = 25;
-            logit_idx = 24;
-            m_back->forward(inp, &g_metal);
-            n_back->forward(inp, &g_neon);
-            m_back->read_logits_row_fp32(0, lm.data());
-            n_back->read_logits_row_fp32(0, ln.data());
-            for (uint32_t v = 0; v < w.config.vocab_size; ++v)
-                ASSERT_TRUE(std::fabs(lm[v]-ln[v]) < 0.05f, "Affine partial-tile parity");
+        if (dt == carbon::WeightDType::Q4_A64 || dt == carbon::WeightDType::AUTO) {
+            // Tail rows in the 16- and 32-row tiles and a partially filled KV page.
+            for (int len : {13, 25}) {
+                sm.q_len = sm.kv_len = inp.total_tokens = len;
+                logit_idx = len - 1;
+                m_back->forward(inp, &g_metal);
+                n_back->forward(inp, &g_neon);
+                m_back->read_logits_row_fp32(0, lm.data());
+                n_back->read_logits_row_fp32(0, ln.data());
+                for (uint32_t v = 0; v < w.config.vocab_size; ++v)
+                    ASSERT_TRUE(std::fabs(lm[v] - ln[v]) < 0.05f, "Quantized partial-tile parity");
+            }
         }
 
         // Step B: Decode M = 1 at kv_len = 160 (triggers Split-K FlashDecoding + q4_gemv_m1!)
@@ -460,6 +555,31 @@ void test_metal_vs_neon_parity_if_available() {
         ASSERT_TRUE(max_diff_decode < 0.05f, "Metal vs NEON Split-K decode (M=1) logit diff > 0.05");
         ASSERT_TRUE(g_metal == g_neon, "Metal vs NEON Split-K decode greedy argmax mismatch");
 
+        // Compare the same trajectory with and without Metal feedback.
+        // Cross a noncontiguous page boundary, override a predicted input,
+        // then abandon the last in-flight step for a different batch.
+        auto decode = [&](bool pipeline) {
+            auto one = inp;
+            std::vector<int32_t> ids;
+            int32_t id = g_metal;
+            one.stream_id = pipeline ? 7 : 0;
+            one.more_decode_steps = pipeline;
+            for (d_pos = 159; d_pos < 174; ++d_pos) {
+                d_slot = btable[d_pos / 16] * 16 + d_pos % 16;
+                d_sm.kv_len = d_pos + 1;
+                d_tok = d_pos == 165 ? (id + 1) % w.config.vocab_size : id;
+                m_back->forward(one, &id);
+                ids.push_back(id);
+                if (pipeline)
+                    ASSERT_TRUE((m_back->logits_fp16_ptr() == nullptr) == (d_pos % 16 != 15),
+                                "Lookahead must stop at the page boundary");
+            }
+            return ids;
+        };
+        auto synchronous = decode(false);
+        auto pipelined = decode(true);
+        ASSERT_TRUE(synchronous == pipelined, "Metal feedback changed greedy IDs");
+
         // Step C: Batched Decode M = 4 (exercises q4_gemv_batched / fp16_gemv_batched!)
         int32_t b_toks[4] = {11, 22, 33, 44};
         int32_t b_pos[4] = {0, 0, 0, 0};
@@ -483,13 +603,50 @@ void test_metal_vs_neon_parity_if_available() {
         m_back->forward(inp, bg_m);
         n_back->forward(inp, bg_n);
         for (int s = 0; s < 4; ++s) {
+            m_back->read_logits_row_fp32(s, lm.data());
+            n_back->read_logits_row_fp32(s, ln.data());
+            for (uint32_t v = 0; v < w.config.vocab_size; ++v)
+                ASSERT_TRUE(std::fabs(lm[v] - ln[v]) < 0.05f, "Batched decode logit parity");
             ASSERT_TRUE(bg_m[s] == bg_n[s], "Metal vs NEON M=4 batched GEMV argmax mismatch");
+        }
+
+        carbon::RowSampling rows[] = {{1}, {40, 1.4f, 0.82f, 0, 0.73f},
+                                      {64, 3.0f, 1, 0.4f, 0.91f}, {0}};
+        inp.greedy_only = false;
+        inp.sampling = rows;
+        m_back->forward(inp, bg_m);
+        for (int s = 0; s < 4; ++s) {
+            m_back->read_logits_row_fp32(s, lm.data());
+            if (rows[s].k)
+                ASSERT_TRUE(bg_m[s] == reference_sample(lm, rows[s]), "Mixed Metal top-k selection");
+            else
+                ASSERT_TRUE(std::max_element(lm.begin(), lm.end()) - lm.begin() == bg_n[s],
+                            "CPU fallback row logits unavailable");
+        }
+        for (int s = 0; s < 4; ++s)
+            rows[s] = {carbon::RowSampling::full_distribution, 1.2f, 1, 0, 0.12f + 0.25f*s};
+        m_back->forward(inp, bg_m);
+        for (int s = 0; s < 4; ++s) {
+            m_back->read_logits_row_fp32(s, lm.data());
+            ASSERT_TRUE(bg_m[s] == reference_sample(lm, rows[s]), "Full Metal temperature sampling");
+        }
+
+        if (dt == carbon::WeightDType::FP16) {
+            // Equal logits put all 64 winners in the same 256-token block.
+            auto& head = w.lm_head_tied ? w.tok_embeddings : w.lm_head;
+            std::memset(head.data.ptr, 0, head.data.size_bytes);
+            m_back->init(w, 64, 256, 16);
+            rows[0] = {1};
+            rows[2] = {64, 1, 1, 0, 0.999f};
+            m_back->forward(inp, bg_m);
+            ASSERT_TRUE(bg_m[0] == 0 && bg_m[2] == 63, "Top-k ties must use ascending token IDs");
         }
 
         std::printf("[PASS] Metal 3 GPU vs ARM NEON Parity (%s): prefill_max_diff=%.5f, splitk_decode_max_diff=%.5f\n",
                     dt == carbon::WeightDType::AUTO ? "Q4_K/Q6_K/FP16" : carbon::weight_dtype_name(dt),
                     max_diff_prefill, max_diff_decode);
     }
+    test_mixed_sampling(std::move(metal));
 }
 
 void test_http_and_sse_server() {
